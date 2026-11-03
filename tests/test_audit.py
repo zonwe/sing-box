@@ -864,6 +864,43 @@ class HttpIntegrationTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_malformed_post_body_is_refused_without_losing_the_connection_state(self):
+        """An unread body must never desynchronise the next keep-alive request.
+
+        Clamping an oversized Content-Length used to leave the surplus bytes in
+        the socket, so the parser read the remainder as a request line, closed
+        the connection without a reply and logged a traceback.
+        """
+        port = self.server.server_address[1]
+        cases = (
+            ("Content-Length: 999999999\r\n", 413),
+            ("Content-Length: 3\r\nTransfer-Encoding: chunked\r\n", 411),
+            ("Content-Length: not-a-number\r\n", 400),
+            ("Content-Length: -5\r\n", 400),
+        )
+        for headers, expected in cases:
+            with self.subTest(headers=headers):
+                log = io.StringIO()
+                with mock.patch.object(audit.sys, "stderr", log):
+                    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        connection.putrequest("POST", "/api/auth")
+                        for line in headers.splitlines():
+                            name, _, value = line.partition(": ")
+                            connection.putheader(name, value)
+                        connection.endheaders(b"{}")
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, expected)
+                        response.read()
+                    finally:
+                        connection.close()
+                    # The refusal is a normal answer, not an internal failure.
+                    self.assertNotIn("Traceback", log.getvalue())
+                # The service still answers afterwards on a fresh connection.
+                with self.request("/api/health") as response:
+                    self.assertEqual(response.status, 200)
+                    response.read()
+
     def test_slow_requests_are_named_in_the_service_log(self):
         quiet = io.StringIO()
         with mock.patch.object(audit, "SLOW_REQUEST_SECONDS", 3600):

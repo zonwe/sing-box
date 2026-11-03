@@ -65,6 +65,10 @@ COLLECTOR_STATUS_GRACE = 15
 REQUEST_QUEUE_SIZE = 128
 # Idle keep-alive sockets are dropped after this many seconds.
 CLIENT_IDLE_TIMEOUT = 30
+# The dashboard's only POST body is a {"token": "16+ chars"} document, so a few
+# hundred bytes are enough.  The limit is declared instead of clamped because a
+# partially read body would desynchronise the next keep-alive request.
+POST_BODY_LIMIT = 4096
 # Requests that take at least this long are named in the service log.  The
 # dashboard refreshes several endpoints in parallel, so a wide range or a very
 # large window otherwise shows up only as unexplained CPU time.
@@ -1495,9 +1499,10 @@ class AuditHandler(BaseHTTPRequestHandler):
     def handle_one_request(self):
         try:
             super().handle_one_request()
-        except (socket.timeout, TimeoutError, ConnectionResetError, BrokenPipeError):
-            # An idle keep-alive socket or a client that vanished between
-            # requests is expected; do not log a traceback for it.
+        except (socket.timeout, TimeoutError, ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            # An idle keep-alive socket, a client that vanished between
+            # requests, or a malformed request the parser rejected while the
+            # peer was already gone is expected; do not log a traceback for it.
             self.close_connection = True
 
     def _internal_error(self, error):
@@ -1636,10 +1641,37 @@ class AuditHandler(BaseHTTPRequestHandler):
         if parsed.path != "/api/auth":
             self.send_error(HTTPStatus.NOT_FOUND)
             return
-        length = clamp(as_int(self.headers.get("Content-Length")), 0, 4096)
+        # The only POST body is a {"token": "..."} document.  A body that does
+        # not match the declared length desynchronises the keep-alive stream:
+        # the unread remainder is parsed as the next request line, which closes
+        # the socket without a reply and logs a traceback.  Refuse both an
+        # oversized and an unparseable Content-Length instead of clamping them,
+        # because a clamped read leaves the surplus bytes behind.
+        if self.headers.get("Transfer-Encoding"):
+            # Chunked bodies are not supported here, and an ambiguous
+            # Transfer-Encoding + Content-Length pair must not be guessed at.
+            self.close_connection = True
+            self._json({"ok": False, "message": "不支持的传输编码"}, HTTPStatus.LENGTH_REQUIRED)
+            return
+        raw_length = self.headers.get("Content-Length")
+        length = 0
+        if raw_length is not None:
+            try:
+                length = int(raw_length.strip())
+            except ValueError:
+                length = -1
+        if length < 0:
+            self.close_connection = True
+            self._json({"ok": False, "message": "请求长度无效"}, HTTPStatus.BAD_REQUEST)
+            return
+        if length > POST_BODY_LIMIT:
+            self.close_connection = True
+            self._json({"ok": False, "message": "请求内容过大"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
         try:
             payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
         except ValueError:
+            self.close_connection = True
             self._json({"ok": False, "message": "请求格式无效"}, HTTPStatus.BAD_REQUEST)
             return
         supplied = str(payload.get("token") or "")
