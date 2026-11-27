@@ -2,6 +2,38 @@
 is_systemd=$(type -P systemctl)
 is_openrc=$(type -P rc-service)
 
+ensure_audit_user() {
+    local audit_user=${is_audit_user:-$is_audit_name} nologin
+    id -u "$audit_user" &>/dev/null && return 0
+    nologin=$(type -P nologin || echo /sbin/nologin)
+    if type -P useradd &>/dev/null; then
+        useradd --system --no-create-home --shell "$nologin" --user-group "$audit_user" &>/dev/null ||
+            useradd --system --no-create-home --shell "$nologin" "$audit_user" &>/dev/null || return 1
+    elif type -P adduser &>/dev/null; then
+        addgroup -S "$audit_user" &>/dev/null
+        adduser -S -D -H -s "$nologin" -G "$audit_user" "$audit_user" &>/dev/null || return 1
+    else
+        return 1
+    fi
+}
+
+fix_audit_permissions() {
+    local audit_user=${is_audit_user:-$is_audit_name}
+    id -u "$audit_user" &>/dev/null || return 0
+    if [[ -d $is_audit_dir ]]; then
+        chown -R "root:$audit_user" "$is_audit_dir" 2>/dev/null
+        chmod 750 "$is_audit_dir" 2>/dev/null
+    fi
+    if [[ -f $is_audit_config ]]; then
+        chown "root:$audit_user" "$is_audit_config" 2>/dev/null
+        chmod 640 "$is_audit_config" 2>/dev/null
+    fi
+    if [[ -d $is_audit_data_dir ]]; then
+        chown -R "$audit_user:$audit_user" "$is_audit_data_dir" 2>/dev/null
+        chmod 750 "$is_audit_data_dir" 2>/dev/null
+    fi
+}
+
 install_service() {
     if [[ $is_systemd ]]; then
         install_service_systemd $1
@@ -63,8 +95,18 @@ ProtectSystem=full
 WantedBy=multi-user.target"
         ;;
     $is_audit_name)
-        local python_bin
+        local python_bin audit_user audit_group audit_caps=
         python_bin=$(type -P python3)
+        audit_user=${is_audit_user:-$is_audit_name}
+        if ensure_audit_user; then
+            audit_group=$audit_user
+            fix_audit_permissions
+            audit_caps="AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE"
+        else
+            audit_user=root
+            audit_group=root
+        fi
         cat >/lib/systemd/system/$is_audit_name.service <<EOF
 [Unit]
 Description=$is_core_name Traffic Audit Service
@@ -73,7 +115,8 @@ Wants=network-online.target $is_core.service
 
 [Service]
 Type=simple
-User=root
+User=$audit_user
+Group=$audit_group
 WorkingDirectory=$is_audit_data_dir
 ExecStart=$python_bin $is_audit_server --config $is_audit_config
 Restart=on-failure
@@ -84,6 +127,8 @@ PrivateTmp=true
 ProtectSystem=full
 ProtectHome=true
 ReadOnlyPaths=$is_core_dir
+ReadWritePaths=$is_audit_data_dir
+${audit_caps:+$audit_caps}
 
 [Install]
 WantedBy=multi-user.target

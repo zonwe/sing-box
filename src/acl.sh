@@ -276,7 +276,8 @@ acl_join_ports() {
 
 # 生成 nftables 规则文件内容
 acl_render_nft() {
-    local cidr family allow4 allow6 ports
+    local cidr family ports list4 list6
+    local -a allow4=() allow6=()
     ports=$(acl_join_ports "${acl_ports[@]}")
     for cidr in "${acl_allow[@]}"; do
         family=$(acl_addr_family "$cidr")
@@ -292,10 +293,20 @@ acl_render_nft() {
         echo "        type filter hook input priority filter; policy accept;"
         echo "        ct state established,related accept"
         echo "        iifname \"lo\" accept"
-        echo "        tcp dport { $ports } ip saddr { ${allow4[*]} } accept"
-        echo "        tcp dport { $ports } ip6 saddr { ${allow6[*]} } accept"
-        echo "        udp dport { $ports } ip saddr { ${allow4[*]} } accept"
-        echo "        udp dport { $ports } ip6 saddr { ${allow6[*]} } accept"
+        if [[ ${#allow4[@]} -gt 0 ]]; then
+            list4=$(acl_join_ports "${allow4[@]}")
+            echo "        tcp dport { $ports } ip saddr { $list4 } accept"
+        fi
+        if [[ ${#allow6[@]} -gt 0 ]]; then
+            list6=$(acl_join_ports "${allow6[@]}")
+            echo "        tcp dport { $ports } ip6 saddr { $list6 } accept"
+        fi
+        if [[ ${#allow4[@]} -gt 0 ]]; then
+            echo "        udp dport { $ports } ip saddr { $list4 } accept"
+        fi
+        if [[ ${#allow6[@]} -gt 0 ]]; then
+            echo "        udp dport { $ports } ip6 saddr { $list6 } accept"
+        fi
         echo "        tcp dport { $ports } drop"
         echo "        udp dport { $ports } drop"
         echo "    }"

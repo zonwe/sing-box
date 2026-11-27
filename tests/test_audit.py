@@ -1,3 +1,4 @@
+import gzip
 import importlib.util
 import http.client
 import io
@@ -511,6 +512,145 @@ class StoreTests(unittest.TestCase):
         self.assertIn("config_name", columns)
         self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM connections").fetchone()[0], 1)
 
+    def test_redundant_indexes_are_absent_and_dropped_on_migration(self):
+        indexes = {
+            row[0] for row in self.store.db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+        }
+        self.assertNotIn("idx_usage_samples_ts", indexes)
+        self.assertNotIn("idx_destination_samples_ts", indexes)
+        self.assertIn("idx_usage_samples_source_ip", indexes)
+
+        # 模拟旧库里存在这两个冗余索引，重新打开时应自动清理。
+        with self.store.lock, self.store.db:
+            self.store.db.execute("CREATE INDEX idx_usage_samples_ts ON usage_samples(ts)")
+            self.store.db.execute("CREATE INDEX idx_destination_samples_ts ON destination_samples(ts)")
+        db_path = self.store.database
+        self.store.close()
+        self.store = audit.AuditStore(db_path, 90)
+        indexes_after = {
+            row[0] for row in self.store.db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+        }
+        self.assertNotIn("idx_usage_samples_ts", indexes_after)
+        self.assertNotIn("idx_destination_samples_ts", indexes_after)
+
+    def test_active_connection_baseline_is_cached_in_memory(self):
+        item = connection()
+        with mock.patch.object(audit.time, "time", return_value=15000):
+            self.store.capture({"uploadTotal": 10, "downloadTotal": 20, "connections": [item]})
+        statements = []
+        self.store.db.set_trace_callback(statements.append)
+        try:
+            item.update(upload=30, download=60)
+            with mock.patch.object(audit.time, "time", return_value=15001):
+                self.store.capture({"uploadTotal": 30, "downloadTotal": 60, "connections": [item]})
+        finally:
+            self.store.db.set_trace_callback(None)
+        self.assertFalse(any("WHERE status = 'active'" in sql for sql in statements))
+
+        # 事务失败回滚后，内存里的活跃基线不能被提前污染。
+        self.store.db.execute(
+            "CREATE TEMP TRIGGER fail_hot BEFORE UPDATE ON connections "
+            "BEGIN SELECT RAISE(FAIL, 'synthetic rollback'); END"
+        )
+        try:
+            item.update(upload=99, download=199)
+            with mock.patch.object(audit.time, "time", return_value=15002):
+                with self.assertRaises(sqlite3.Error):
+                    self.store.capture({"uploadTotal": 99, "downloadTotal": 199, "connections": [item]})
+        finally:
+            self.store.db.execute("DROP TRIGGER fail_hot")
+        self.assertEqual(self.store.active_connections["conn-1"][1:], (30, 60))
+
+    def test_deep_pagination_uses_sql_limit_offset(self):
+        # 2 条 active + 4 条 closed，验证跨边界页与纯 closed 深分页。
+        for idx in range(4):
+            item = connection("closed-{}".format(idx), upload=0, download=0)
+            with mock.patch.object(audit.time, "time", return_value=16000 + idx * 2):
+                self.store.capture({"uploadTotal": 0, "downloadTotal": 0, "connections": [item]})
+        active_items = [
+            connection("active-1", upload=0, download=0),
+            connection("active-2", upload=0, download=0),
+        ]
+        with mock.patch.object(audit.time, "time", return_value=16020):
+            self.store.capture({"uploadTotal": 0, "downloadTotal": 0, "connections": [active_items[0]]})
+        with mock.patch.object(audit.time, "time", return_value=16022):
+            self.store.capture({"uploadTotal": 0, "downloadTotal": 0, "connections": active_items})
+
+        rdb = self.store._reader()
+        statements = []
+        rdb.set_trace_callback(statements.append)
+        try:
+            with mock.patch.object(audit.time, "time", return_value=16025):
+                page1 = self.store.connections({"range": ["1h"], "page": ["1"], "limit": ["2"]})
+                page2 = self.store.connections({"range": ["1h"], "page": ["2"], "limit": ["2"]})
+                page3 = self.store.connections({"range": ["1h"], "page": ["3"], "limit": ["2"]})
+                closed_page2 = self.store.connections({"range": ["1h"], "status": ["closed"], "page": ["2"], "limit": ["2"]})
+        finally:
+            rdb.set_trace_callback(None)
+
+        self.assertEqual(len(page1["items"]), 2)
+        self.assertEqual({item["id"] for item in page1["items"]}, {"active-1", "active-2"})
+        self.assertEqual([item["id"] for item in page2["items"]], ["closed-3", "closed-2"])
+        self.assertEqual([item["id"] for item in page3["items"]], ["closed-1", "closed-0"])
+        self.assertEqual([item["id"] for item in closed_page2["items"]], ["closed-1", "closed-0"])
+        self.assertTrue(any("LIMIT 2 OFFSET 2" in sql for sql in statements))
+
+    def test_csv_export_escapes_formula_injection_and_json_stays_raw(self):
+        evil = connection("conn-evil", upload=10, download=20)
+        evil["metadata"]["host"] = "=CMD|' /C calc'!A0"
+        evil["metadata"]["user"] = "+1+1"
+        evil["metadata"]["inbound"] = "@SUM(A1:A2)"
+        evil["rule"] = "-2+3"
+        with mock.patch.object(audit.time, "time", return_value=17000):
+            self.store.capture({"uploadTotal": 0, "downloadTotal": 0, "connections": [evil]})
+        evil.update(upload=50, download=80)
+        with mock.patch.object(audit.time, "time", return_value=17005):
+            self.store.capture({"uploadTotal": 50, "downloadTotal": 80, "connections": [evil]})
+            csv_out = io.BytesIO()
+            self.store.write_export({"range": ["1h"]}, "csv", csv_out)
+            json_out = io.BytesIO()
+            self.store.write_export({"range": ["1h"]}, "json", json_out)
+            usage_csv = io.BytesIO()
+            self.store.write_usage_export({"range": ["1h"]}, "csv", usage_csv)
+
+        csv_text = csv_out.getvalue().decode("utf-8-sig")
+        self.assertIn("'=CMD|' /C calc'!A0", csv_text)
+        self.assertIn("'+1+1", csv_text)
+        self.assertIn("'@SUM(A1:A2)", csv_text)
+        self.assertIn("'-2+3", csv_text)
+        json_rows = json.loads(json_out.getvalue().decode("utf-8"))
+        self.assertEqual(json_rows[0]["host"], "=CMD|' /C calc'!A0")
+        self.assertIn("'+1+1", usage_csv.getvalue().decode("utf-8-sig"))
+
+    def test_batched_purge_deletes_old_rows_and_preserves_active(self):
+        now = 200_000_000
+        old_ts = now - 10 * 86400
+        with self.store.lock, self.store.db:
+            for idx in range(10):
+                self.store.db.execute(
+                    "INSERT INTO traffic_samples(ts, upload, download) VALUES (?, 1, 2)",
+                    (old_ts - idx,),
+                )
+                self.store.db.execute(
+                    "INSERT INTO connections(id, start_time, last_seen, status) VALUES (?, ?, ?, ?)",
+                    ("old-closed-{}".format(idx), old_ts - idx, old_ts - idx, "closed"),
+                )
+            self.store.db.execute(
+                "INSERT INTO connections(id, start_time, last_seen, status) VALUES ('old-active', ?, ?, 'active')",
+                (old_ts, old_ts),
+            )
+            self.store.db.execute(
+                "INSERT INTO traffic_samples(ts, upload, download) VALUES (?, 5, 6)",
+                (now,),
+            )
+        with mock.patch.object(audit.time, "time", return_value=now):
+            result = self.store.purge(5, batch_size=3)
+        self.assertEqual(result["samples"], 10)
+        self.assertEqual(result["connections"], 10)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM traffic_samples").fetchone()[0], 1)
+        remaining_ids = [row[0] for row in self.store.db.execute("SELECT id FROM connections").fetchall()]
+        self.assertEqual(remaining_ids, ["old-active"])
+
 
 class FakeClashResponse:
     status = 200
@@ -903,19 +1043,17 @@ class HttpIntegrationTests(unittest.TestCase):
 
     def test_slow_requests_are_named_in_the_service_log(self):
         quiet = io.StringIO()
-        with mock.patch.object(audit, "SLOW_REQUEST_SECONDS", 3600):
+        with mock.patch.object(audit._http_api_mod, "SLOW_REQUEST_SECONDS", 3600):
             with mock.patch.object(audit.sys, "stderr", quiet):
                 with self.request("/api/health") as response:
                     response.read()
         self.assertEqual(quiet.getvalue(), "")
 
         log = io.StringIO()
-        with mock.patch.object(audit, "SLOW_REQUEST_SECONDS", 0):
+        with mock.patch.object(audit._http_api_mod, "SLOW_REQUEST_SECONDS", 0):
             with mock.patch.object(audit.sys, "stderr", log):
                 with self.request("/api/summary?range=24h", "test-web-token-123456") as response:
                     response.read()
-                # The client can read the body before the server thread reaches
-                # its finally block, so wait while the patch is still in place.
                 deadline = time.time() + 2
                 while time.time() < deadline and "/api/summary?range=24h" not in log.getvalue():
                     time.sleep(0.05)
@@ -966,6 +1104,48 @@ class HttpIntegrationTests(unittest.TestCase):
             self.request("/api/client-usage?start=invalid&end=10", "test-web-token-123456")
         self.assertEqual(invalid.exception.code, 400)
         invalid.exception.close()
+
+    def test_auth_rate_limiting_blocks_repeated_failures(self):
+        self.server.auth_limiter = audit.AuthRateLimiter(max_failures=3, window_seconds=60, lockout_seconds=60)
+        body = json.dumps({"token": "wrong-token-000000"}).encode("utf-8")
+        for _ in range(3):
+            req = Request(self.base + "/api/auth", data=body, headers={"Content-Type": "application/json"})
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(req, timeout=2)
+            self.assertEqual(denied.exception.code, 401)
+            denied.exception.close()
+        req = Request(self.base + "/api/auth", data=body, headers={"Content-Type": "application/json"})
+        with self.assertRaises(HTTPError) as limited:
+            urlopen(req, timeout=2)
+        self.assertEqual(limited.exception.code, 429)
+        self.assertTrue(int(limited.exception.headers["Retry-After"]) >= 1)
+        limited.exception.close()
+
+    def test_static_asset_etag_304_and_gzip_json_responses(self):
+        with self.request("/app.js") as response:
+            etag = response.headers.get("ETag")
+            self.assertTrue(etag)
+            body = response.read()
+            self.assertGreater(len(body), 1024)
+        req_304 = Request(self.base + "/app.js", headers={"If-None-Match": etag})
+        with self.assertRaises(HTTPError) as not_modified:
+            urlopen(req_304, timeout=2)
+        self.assertEqual(not_modified.exception.code, 304)
+        self.assertEqual(not_modified.exception.read(), b"")
+        not_modified.exception.close()
+
+        # 构造大于 GZIP_MIN_BYTES 的连接列表响应，验证 gzip 压缩生效。
+        self.server.collector.stop()
+        items = [connection("gzip-conn-{}".format(i), upload=i, download=i * 2) for i in range(12)]
+        self.server.store.capture({"uploadTotal": 1000, "downloadTotal": 2000, "connections": items})
+        req_gzip = Request(
+            self.base + "/api/connections?range=24h",
+            headers={"Authorization": "Bearer test-web-token-123456", "Accept-Encoding": "gzip"},
+        )
+        with urlopen(req_gzip, timeout=2) as response:
+            self.assertEqual(response.headers.get("Content-Encoding"), "gzip")
+            decoded = json.loads(gzip.decompress(response.read()).decode("utf-8"))
+            self.assertGreaterEqual(decoded["total"], 12)
 
 
 if __name__ == "__main__":

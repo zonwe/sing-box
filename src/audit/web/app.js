@@ -3,7 +3,11 @@
 const state = {
   token: sessionStorage.getItem("auditToken") || "", range: "24h", customStart: "", customEnd: "",
   page: 1, pages: 1, usagePage: 1, usagePages: 1, configUsagePage: 1, configUsagePages: 1,
-  timer: null, dashboardLoading: false, detailsLoading: false, series: [], flowItems: [], chartHover: null,
+  timer: null, dashboardLoading: false, detailsLoading: false,
+  dashboardRequestId: 0, dashboardController: null,
+  detailRequestId: 0, detailController: null,
+  activeRecordTab: "connections", optionsRangeKey: "",
+  series: [], flowItems: [], chartHover: null, chartHoverFrame: null,
 };
 const $ = (id) => document.getElementById(id);
 const rangeLabels = { "1h": "最近 1 小时", "6h": "最近 6 小时", "24h": "最近 24 小时", "7d": "最近 7 天", "30d": "最近 30 天", all: "全部时间" };
@@ -55,8 +59,10 @@ function shortLabel(value, length = 16) {
 
 const requestTimeout = 12000;
 
-// Browsers describe network-level failures with opaque English messages such as
-// "Failed to fetch". Translate them so the status text stays actionable.
+function isCancelledError(error) {
+  return Boolean(error && error.cancelled);
+}
+
 function failureMessage(error) {
   const message = String((error && error.message) || "");
   if (error && error.name === "AbortError") return "请求超时";
@@ -64,29 +70,58 @@ function failureMessage(error) {
   return message || "无法连接审计服务";
 }
 
-// Fire-and-forget user actions still need a visible failure instead of an
-// unhandled promise rejection in the console.
 function runAction(promise) {
-  promise.catch((error) => toast(failureMessage(error)));
+  promise.catch((error) => {
+    if (!isCancelledError(error)) toast(failureMessage(error));
+  });
+}
+
+function createAbortError(cancelled) {
+  const error = new Error(cancelled ? "请求已取消" : "请求超时");
+  error.name = "AbortError";
+  error.cancelled = Boolean(cancelled);
+  return error;
 }
 
 async function api(path, options = {}) {
-  const headers = new Headers(options.headers || {});
+  const { signal: externalSignal, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers || {});
   if (state.token) headers.set("Authorization", `Bearer ${state.token}`);
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), requestTimeout);
+  let timedOut = false;
+  let externallyAborted = Boolean(externalSignal && externalSignal.aborted);
+  const onExternalAbort = () => {
+    externallyAborted = true;
+    controller.abort();
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      throw createAbortError(true);
+    }
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, requestTimeout);
   let response;
   try {
-    response = await fetch(path, { ...options, headers, cache: "no-store", signal: controller.signal });
+    response = await fetch(path, { ...fetchOptions, headers, cache: "no-store", signal: controller.signal });
   } catch (error) {
+    if (externallyAborted) throw createAbortError(true);
+    if (timedOut) throw createAbortError(false);
     throw new Error(failureMessage(error));
   } finally {
     window.clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
   }
   if (response.status === 401) {
     sessionStorage.removeItem("auditToken");
+    state.token = "";
     showTokenDialog();
-    throw new Error("访问令牌无效");
+    const error = new Error("访问令牌无效");
+    error.unauthorized = true;
+    throw error;
   }
   if (response.status === 503) throw new Error("审计服务繁忙，已自动降频");
   if (!response.ok) throw new Error(`请求失败 (${response.status})`);
@@ -103,16 +138,6 @@ function showTokenDialog(message = "") {
   if (!dialog.open) dialog.showModal();
 }
 
-// Schedule the next refresh only once the current round has finished, so a slow
-// response cannot stack parallel rounds on top of each other.  A round that
-// already takes longer than the interval means the service is behind, so the
-// next round waits longer as well: polling a loaded audit service every five
-// seconds only makes its queue worse.
-//
-// Every round is six aggregate queries over the selected window, which is the
-// largest part of the audit service's CPU on a small VPS.  The cadence therefore
-// comes from the service (GET /api/health) and falls back to a slow default, and
-// a hidden tab stops polling entirely instead of asking for data nobody sees.
 const minRefreshInterval = 5000;
 const maxRefreshInterval = 300000;
 const defaultRefreshInterval = 15000;
@@ -127,12 +152,10 @@ function applyRefreshInterval(seconds) {
 function startRefreshTimer(delay = refreshInterval) {
   if (state.timer) window.clearTimeout(state.timer);
   state.timer = null;
-  // A background tab must not keep the server busy: the chain simply stops here
-  // and the visibility listener below starts it again when the page comes back.
   if (document.hidden) return;
   state.timer = window.setTimeout(async () => {
     const started = Date.now();
-    await loadDashboard();
+    await loadDashboard(false, { force: false });
     const elapsed = Date.now() - started;
     startRefreshTimer(elapsed > refreshInterval
       ? Math.min(maxRefreshInterval, elapsed * 2)
@@ -146,8 +169,6 @@ document.addEventListener("visibilitychange", () => {
     state.timer = null;
     return;
   }
-  // Coming back should show current numbers, but the round still runs through
-  // the same chain so a slow service keeps its backoff.
   startRefreshTimer(0);
 });
 
@@ -182,8 +203,6 @@ function setHealth(collector) {
   document.querySelector(".pulse-panel").classList.toggle("error", !connected);
 }
 
-// The browser cannot reach the audit service at all: a different failure than
-// the collector failing to read the sing-box Clash API.
 function setServiceHealth(message) {
   const element = $("health");
   element.className = "health error";
@@ -212,14 +231,26 @@ function renderSummary(data) {
   setHealth(data.collector);
 }
 
+function cancelHoverFrame() {
+  if (state.chartHoverFrame != null) {
+    window.cancelAnimationFrame(state.chartHoverFrame);
+    state.chartHoverFrame = null;
+  }
+}
+
 function drawTrafficChart(points = state.series, hoverIndex = state.chartHover) {
   state.series = points || [];
   const canvas = $("trafficChart");
   const empty = $("emptyChart");
   const rect = canvas.getBoundingClientRect();
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-  canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+  const targetWidth = Math.max(1, Math.floor(rect.width * dpr));
+  const targetHeight = Math.max(1, Math.floor(rect.height * dpr));
+  // 尺寸未变化时不重置 canvas.width/height，避免频繁重建底层绘图缓冲区。
+  if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+  }
   const context = canvas.getContext("2d");
   context.setTransform(dpr, 0, 0, dpr, 0, 0);
   const width = rect.width;
@@ -562,12 +593,14 @@ function renderConfigUsage(data) {
   body.innerHTML = data.items.map((item) => `<tr><td title="${escapeHtml(item.config_name)}">${escapeHtml(item.config_name || "未识别")}</td><td>${formatTime(item.first_seen_at)}</td><td>${formatTime(item.last_seen_at)}</td><td class="number">${new Intl.NumberFormat("zh-CN").format(item.clients)}</td><td class="number">${new Intl.NumberFormat("zh-CN").format(item.users)}</td><td class="number">${new Intl.NumberFormat("zh-CN").format(item.connections)}</td><td class="number upload">${formatBytes(item.upload)}</td><td class="number download">${formatBytes(item.download)}</td><td class="number total-value">${formatBytes(item.total)}</td></tr>`).join("");
 }
 
-async function loadOptions() {
-  const data = await api(`/api/options?${timeParams()}`);
+async function loadOptions(signal) {
+  const rangeKey = timeParams().toString();
+  const data = await api(`/api/options?${rangeKey}`, { signal });
   const select = $("protocol");
   const selected = select.value;
   select.innerHTML = '<option value="">全部协议</option>' + data.protocols.map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`).join("");
   select.value = selected;
+  state.optionsRangeKey = rangeKey;
 }
 
 function connectionQuery() {
@@ -596,22 +629,53 @@ function configUsageQuery() {
   return params;
 }
 
-async function loadConnections() { renderConnections(await api(`/api/connections?${connectionQuery()}`)); }
-async function loadUsage() { renderUsage(await api(`/api/client-usage?${usageQuery()}`)); }
-async function loadConfigUsage() { renderConfigUsage(await api(`/api/config-usage?${configUsageQuery()}`)); }
+async function loadConnections(signal) { renderConnections(await api(`/api/connections?${connectionQuery()}`, { signal })); }
+async function loadUsage(signal) { renderUsage(await api(`/api/client-usage?${usageQuery()}`, { signal })); }
+async function loadConfigUsage(signal) { renderConfigUsage(await api(`/api/config-usage?${configUsageQuery()}`, { signal })); }
 
-async function loadDetailData() {
-  if (state.detailsLoading) return;
+async function loadDetailData({ force = false } = {}) {
+  if (state.detailsLoading && !force) return;
+  if (state.detailController) state.detailController.abort();
+  const controller = new AbortController();
+  const requestId = ++state.detailRequestId;
+  state.detailController = controller;
   state.detailsLoading = true;
   try {
-    await Promise.all([loadConfigUsage(), loadUsage(), loadConnections(), loadOptions()]);
+    const tab = state.activeRecordTab || "connections";
+    const rangeKey = timeParams().toString();
+    const tasks = [];
+    if (tab === "configs") {
+      tasks.push(loadConfigUsage(controller.signal));
+    } else if (tab === "clients") {
+      tasks.push(loadUsage(controller.signal));
+    } else {
+      tasks.push(loadConnections(controller.signal));
+      if (force || state.optionsRangeKey !== rangeKey) {
+        tasks.push(loadOptions(controller.signal));
+      }
+    }
+    const results = await Promise.allSettled(tasks);
+    if (requestId !== state.detailRequestId || controller.signal.aborted) return;
+    const failed = results
+      .filter((item) => item.status === "rejected" && !isCancelledError(item.reason))
+      .map((item) => item.reason);
+    if (failed.length && !failed.some((error) => error.unauthorized)) {
+      toast(failureMessage(failed[0]));
+    }
   } finally {
-    state.detailsLoading = false;
+    if (requestId === state.detailRequestId) {
+      state.detailsLoading = false;
+      state.detailController = null;
+    }
   }
 }
 
-async function loadDashboard(showNotice = false) {
-  if (state.dashboardLoading) return;
+async function loadDashboard(showNotice = false, { force = false } = {}) {
+  if (state.dashboardLoading && !force) return;
+  if (state.dashboardController) state.dashboardController.abort();
+  const controller = new AbortController();
+  const requestId = ++state.dashboardRequestId;
+  state.dashboardController = controller;
   state.dashboardLoading = true;
   try {
     const query = timeParams();
@@ -620,67 +684,105 @@ async function loadDashboard(showNotice = false) {
     const configQuery = new URLSearchParams(query);
     configQuery.set("page", "1");
     configQuery.set("limit", "6");
-    const [summary, series, destinations, activity, flow, configs] = await Promise.all([
-      api(`/api/summary?${query}`),
-      api(`/api/timeseries?${query}`),
-      api(`/api/top-destinations?${query}`),
-      api(`/api/activity?${activityQuery}`),
-      api(`/api/traffic-flow?${query}`),
-      api(`/api/config-usage?${configQuery}`),
+    const signal = controller.signal;
+    const results = await Promise.allSettled([
+      api(`/api/summary?${query}`, { signal }),
+      api(`/api/timeseries?${query}`, { signal }),
+      api(`/api/top-destinations?${query}`, { signal }),
+      api(`/api/activity?${activityQuery}`, { signal }),
+      api(`/api/traffic-flow?${query}`, { signal }),
+      api(`/api/config-usage?${configQuery}`, { signal }),
     ]);
-    renderSummary(summary);
-    state.chartHover = null;
-    $("chartTooltip").hidden = true;
-    drawTrafficChart(series.points);
-    renderDestinations(destinations.items);
-    renderConfigChart(configs.items);
-    renderHeatmap(activity.cells);
-    renderFlow(flow.items);
-    if ($("recordsDrawer").open) await loadDetailData();
-    if (showNotice) toast("数据已刷新");
-  } catch (error) {
-    if (error.message !== "访问令牌无效") {
-      setServiceHealth(error.message);
-      // Background refreshes already report the problem in the header, so only
-      // surface the toast for a refresh the user explicitly asked for.
-      if (showNotice) toast(error.message);
+    if (requestId !== state.dashboardRequestId || signal.aborted) return;
+    const [summaryRes, seriesRes, destinationsRes, activityRes, flowRes, configsRes] = results;
+    if (summaryRes.status === "fulfilled") renderSummary(summaryRes.value);
+    if (seriesRes.status === "fulfilled") {
+      cancelHoverFrame();
+      state.chartHover = null;
+      $("chartTooltip").hidden = true;
+      drawTrafficChart(seriesRes.value.points);
+    }
+    if (destinationsRes.status === "fulfilled") renderDestinations(destinationsRes.value.items);
+    if (configsRes.status === "fulfilled") renderConfigChart(configsRes.value.items);
+    if (activityRes.status === "fulfilled") renderHeatmap(activityRes.value.cells);
+    if (flowRes.status === "fulfilled") renderFlow(flowRes.value.items);
+
+    const errors = results
+      .filter((item) => item.status === "rejected" && !isCancelledError(item.reason))
+      .map((item) => item.reason);
+    const hasUnauthorized = errors.some((error) => error.unauthorized);
+    if (errors.length === results.length) {
+      if (!hasUnauthorized) {
+        const message = failureMessage(errors[0]);
+        setServiceHealth(message);
+        if (showNotice) toast(message);
+      }
+      return;
+    }
+    if (errors.length > 0 && !hasUnauthorized) {
+      if (summaryRes.status !== "fulfilled") setServiceHealth(failureMessage(errors[0]));
+      if (showNotice) toast(`部分数据加载失败：${failureMessage(errors[0])}`);
+    } else if (showNotice) {
+      toast("数据已刷新");
+    }
+    if ($("recordsDrawer").open && requestId === state.dashboardRequestId) {
+      await loadDetailData({ force: true });
     }
   } finally {
-    state.dashboardLoading = false;
+    if (requestId === state.dashboardRequestId) {
+      state.dashboardLoading = false;
+      state.dashboardController = null;
+    }
   }
 }
 
-function downloadConnections(format) {
-  const params = connectionQuery();
+async function downloadExport(endpoint, query, format, fallbackPrefix, label) {
+  const params = new URLSearchParams(query);
   params.delete("page");
   params.delete("limit");
   params.set("format", format);
-  fetch(`/api/export?${params}`, { headers: { Authorization: `Bearer ${state.token}` } })
-    .then((response) => { if (!response.ok) throw new Error("导出失败"); const disposition = response.headers.get("Content-Disposition") || ""; const name = disposition.match(/filename="([^"]+)"/)?.[1] || `sing-box-audit.${format}`; return Promise.all([response.blob(), name]); })
-    .then(([blob, name]) => { const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = name; link.click(); URL.revokeObjectURL(url); toast(`已导出 ${format.toUpperCase()}`); })
-    .catch((error) => toast(failureMessage(error)));
-}
-
-function downloadUsage(format) {
-  const params = usageQuery();
-  params.delete("page");
-  params.delete("limit");
-  params.set("format", format);
-  fetch(`/api/usage-export?${params}`, { headers: { Authorization: `Bearer ${state.token}` } })
-    .then((response) => { if (!response.ok) throw new Error("导出失败"); const disposition = response.headers.get("Content-Disposition") || ""; const name = disposition.match(/filename="([^"]+)"/)?.[1] || `sing-box-audit-usage.${format}`; return Promise.all([response.blob(), name]); })
-    .then(([blob, name]) => { const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = name; link.click(); URL.revokeObjectURL(url); toast(`已导出 IP / 配置用量 ${format.toUpperCase()}`); })
-    .catch((error) => toast(failureMessage(error)));
-}
-
-function downloadConfigUsage(format) {
-  const params = configUsageQuery();
-  params.delete("page");
-  params.delete("limit");
-  params.set("format", format);
-  fetch(`/api/config-usage-export?${params}`, { headers: { Authorization: `Bearer ${state.token}` } })
-    .then((response) => { if (!response.ok) throw new Error("导出失败"); const disposition = response.headers.get("Content-Disposition") || ""; const name = disposition.match(/filename="([^"]+)"/)?.[1] || `sing-box-audit-config-usage.${format}`; return Promise.all([response.blob(), name]); })
-    .then(([blob, name]) => { const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = name; link.click(); URL.revokeObjectURL(url); toast(`已导出配置文件用量 ${format.toUpperCase()}`); })
-    .catch((error) => toast(failureMessage(error)));
+  const headers = new Headers();
+  if (state.token) headers.set("Authorization", `Bearer ${state.token}`);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), requestTimeout);
+  let response;
+  try {
+    response = await fetch(`${endpoint}?${params}`, { headers, cache: "no-store", signal: controller.signal });
+  } catch (error) {
+    toast(failureMessage(error));
+    return;
+  } finally {
+    window.clearTimeout(timer);
+  }
+  if (response.status === 401) {
+    sessionStorage.removeItem("auditToken");
+    state.token = "";
+    showTokenDialog();
+    toast("访问令牌无效");
+    return;
+  }
+  if (response.status === 503) {
+    toast("审计服务繁忙，请稍后重试");
+    return;
+  }
+  if (!response.ok) {
+    toast(`导出失败 (${response.status})`);
+    return;
+  }
+  try {
+    const disposition = response.headers.get("Content-Disposition") || "";
+    const name = disposition.match(/filename="([^"]+)"/)?.[1] || `${fallbackPrefix}.${format}`;
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    link.click();
+    URL.revokeObjectURL(url);
+    toast(`已导出 ${label}${format.toUpperCase()}`);
+  } catch (error) {
+    toast(failureMessage(error));
+  }
 }
 
 let searchTimer;
@@ -691,8 +793,9 @@ $("range").addEventListener("change", () => {
   state.page = 1;
   state.usagePage = 1;
   state.configUsagePage = 1;
+  state.optionsRangeKey = "";
   $("customRange").hidden = state.range !== "custom";
-  if (state.range !== "custom") loadDashboard();
+  if (state.range !== "custom") loadDashboard(false, { force: true });
 });
 $("applyRange").addEventListener("click", () => {
   const start = $("rangeStart").value;
@@ -703,9 +806,10 @@ $("applyRange").addEventListener("click", () => {
   state.page = 1;
   state.usagePage = 1;
   state.configUsagePage = 1;
-  loadDashboard(true);
+  state.optionsRangeKey = "";
+  loadDashboard(true, { force: true });
 });
-$("refresh").addEventListener("click", () => loadDashboard(true));
+$("refresh").addEventListener("click", () => loadDashboard(true, { force: true }));
 $("protocol").addEventListener("change", () => { state.page = 1; runAction(loadConnections()); });
 $("status").addEventListener("change", () => { state.page = 1; runAction(loadConnections()); });
 $("search").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { state.page = 1; runAction(loadConnections()); }, 280); });
@@ -717,24 +821,29 @@ $("usagePrevPage").addEventListener("click", () => { if (state.usagePage > 1) { 
 $("usageNextPage").addEventListener("click", () => { if (state.usagePage < state.usagePages) { state.usagePage += 1; runAction(loadUsage()); } });
 $("configUsagePrevPage").addEventListener("click", () => { if (state.configUsagePage > 1) { state.configUsagePage -= 1; runAction(loadConfigUsage()); } });
 $("configUsageNextPage").addEventListener("click", () => { if (state.configUsagePage < state.configUsagePages) { state.configUsagePage += 1; runAction(loadConfigUsage()); } });
-$("exportCsv").addEventListener("click", () => downloadConnections("csv"));
-$("usageExportCsv").addEventListener("click", () => downloadUsage("csv"));
-$("usageExportJson").addEventListener("click", () => downloadUsage("json"));
-$("configUsageExportCsv").addEventListener("click", () => downloadConfigUsage("csv"));
-$("configUsageExportJson").addEventListener("click", () => downloadConfigUsage("json"));
-$("exportJson").addEventListener("click", () => downloadConnections("json"));
-$("recordsDrawer").addEventListener("toggle", () => { if ($("recordsDrawer").open) runAction(loadDetailData()); });
+$("exportCsv").addEventListener("click", () => downloadExport("/api/export", connectionQuery(), "csv", "sing-box-audit", ""));
+$("exportJson").addEventListener("click", () => downloadExport("/api/export", connectionQuery(), "json", "sing-box-audit", ""));
+$("usageExportCsv").addEventListener("click", () => downloadExport("/api/usage-export", usageQuery(), "csv", "sing-box-audit-usage", "IP / 配置用量 "));
+$("usageExportJson").addEventListener("click", () => downloadExport("/api/usage-export", usageQuery(), "json", "sing-box-audit-usage", "IP / 配置用量 "));
+$("configUsageExportCsv").addEventListener("click", () => downloadExport("/api/config-usage-export", configUsageQuery(), "csv", "sing-box-audit-config-usage", "配置文件用量 "));
+$("configUsageExportJson").addEventListener("click", () => downloadExport("/api/config-usage-export", configUsageQuery(), "json", "sing-box-audit-config-usage", "配置文件用量 "));
+$("recordsDrawer").addEventListener("toggle", () => {
+  if ($("recordsDrawer").open) runAction(loadDetailData({ force: true }));
+});
 document.querySelectorAll("[data-record-tab]").forEach((button) => button.addEventListener("click", () => {
+  const nextTab = button.dataset.recordTab;
+  state.activeRecordTab = nextTab;
   document.querySelectorAll("[data-record-tab]").forEach((item) => {
     const selected = item === button;
     item.classList.toggle("active", selected);
     item.setAttribute("aria-selected", String(selected));
   });
   document.querySelectorAll("[data-record-panel]").forEach((panel) => {
-    const selected = panel.dataset.recordPanel === button.dataset.recordTab;
+    const selected = panel.dataset.recordPanel === nextTab;
     panel.hidden = !selected;
     panel.classList.toggle("active", selected);
   });
+  if ($("recordsDrawer").open) runAction(loadDetailData({ force: true }));
 }));
 $("trafficChart").addEventListener("pointermove", (event) => {
   if (!state.series.length) return;
@@ -743,31 +852,48 @@ $("trafficChart").addEventListener("pointermove", (event) => {
   const padRight = 14;
   const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left - padLeft) / Math.max(1, rect.width - padLeft - padRight)));
   const index = Math.round(ratio * (state.series.length - 1));
-  const point = state.series[index];
-  state.chartHover = index;
-  drawTrafficChart();
   const tooltip = $("chartTooltip");
-  tooltip.innerHTML = `<strong>${formatTime(point.time || point.ts * 1000)}</strong><span class="download">下载 ${formatBytes(point.download)}</span><br><span class="upload">上传 ${formatBytes(point.upload)}</span>`;
-  tooltip.hidden = false;
   tooltip.style.left = `${Math.max(8, Math.min(rect.width - 150, event.clientX - rect.left + 14))}px`;
   tooltip.style.top = "32px";
+  if (index === state.chartHover) return;
+  state.chartHover = index;
+  const point = state.series[index];
+  tooltip.innerHTML = `<strong>${formatTime(point.time || point.ts * 1000)}</strong><span class="download">下载 ${formatBytes(point.download)}</span><br><span class="upload">上传 ${formatBytes(point.upload)}</span>`;
+  tooltip.hidden = false;
+  if (state.chartHoverFrame == null) {
+    state.chartHoverFrame = window.requestAnimationFrame(() => {
+      state.chartHoverFrame = null;
+      drawTrafficChart();
+    });
+  }
 });
 $("trafficChart").addEventListener("pointerleave", () => {
-  state.chartHover = null;
+  cancelHoverFrame();
   $("chartTooltip").hidden = true;
-  drawTrafficChart();
+  if (state.chartHover !== null) {
+    state.chartHover = null;
+    drawTrafficChart();
+  }
 });
 $("tokenForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   const token = $("tokenInput").value.trim();
   try {
     const response = await fetch("/api/auth", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }) });
+    if (response.status === 429) {
+      let message = "尝试次数过多，请稍后再试";
+      try {
+        const body = await response.json();
+        if (body && body.message) message = body.message;
+      } catch (_ignored) {}
+      throw new Error(message);
+    }
     if (!response.ok) throw new Error("访问令牌无效，请重新输入");
     state.token = token;
     sessionStorage.setItem("auditToken", token);
     $("tokenDialog").close();
     $("tokenError").textContent = "";
-    loadDashboard();
+    loadDashboard(false, { force: true });
     startRefreshTimer();
   } catch (error) {
     $("tokenError").textContent = failureMessage(error);
@@ -787,17 +913,14 @@ async function boot() {
   state.customEnd = $("rangeEnd").value;
   try {
     const health = await fetch("/api/health", { cache: "no-store" }).then((response) => response.json());
-    // Older services do not publish a cadence; the slow default stands in.
     applyRefreshInterval(health.refresh_interval);
     if (health.auth_required && !state.token) { showTokenDialog(); return; }
-    await loadDashboard();
+    await loadDashboard(false, { force: true });
   } catch (error) {
     const message = failureMessage(error);
     setServiceHealth(message);
     toast(message);
   }
-  // A service that is still restarting when the page loads must recover on its
-  // own instead of staying dead until the next manual reload.
   startRefreshTimer();
 }
 

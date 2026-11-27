@@ -41,8 +41,11 @@ validate_scripts() {
         [[ -f $file ]] || continue
         bash -n "$file" || return 1
     done
-    if [[ -f $directory/src/audit/server.py ]] && type -P python3 &>/dev/null; then
-        python3 -c 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")' "$directory/src/audit/server.py" || return 1
+    if [[ -d $directory/src/audit ]] && type -P python3 &>/dev/null; then
+        for file in "$directory"/src/audit/*.py; do
+            [[ -f $file ]] || continue
+            python3 -c 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")' "$file" || return 1
+        done
     fi
     chmod +x "$directory/sing-box.sh"
 }

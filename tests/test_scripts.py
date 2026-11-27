@@ -225,6 +225,57 @@ audit_set "$OPTION" "$VALUE"
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(saved[key], expected)
 
+    def test_audit_set_validation_failure_does_not_leak_temp_files(self):
+        tmp_dir = self.root / "audit-tmp"
+        tmp_dir.mkdir()
+        config = {
+            "listen": "127.0.0.1", "port": 9091,
+            "database": (self.root / "audit.db").as_posix(),
+            "config_dir": self.conf.as_posix(),
+            "collector_url": "http://127.0.0.1:9090",
+            "web_token": "0123456789abcdef0123456789abcdef",
+            "poll_interval": 1, "retention_days": 90,
+        }
+        (self.root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        script = functions("src/audit.sh", "audit_validate_listen", "audit_validate_port", "audit_set") + '''
+err() { printf '%s\\n' "$*" >&2; exit 1; }
+audit_require_root() { :; }
+audit_service_action() { return 0; }
+audit_sync_permissions() { :; }
+is_test() { [[ $1 == port && $2 =~ ^[0-9]+$ && $2 -ge 1 && $2 -le 65535 ]] && echo 1; }
+audit_set "$OPTION" "$VALUE"
+'''
+        for option, value in (("retention", "0"), ("interval", "99"), ("token", "short"), ("unknown", "x")):
+            with self.subTest(option=option, value=value):
+                result = self.run_shell(script, OPTION=option, VALUE=value, TMPDIR=tmp_dir.as_posix())
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(list(tmp_dir.iterdir()), [])
+
+    def test_audit_service_is_ready_checks_service_and_health(self):
+        script = functions("src/audit.sh", "audit_service_is_ready") + '''
+sleep() { :; }
+systemctl() { [[ $SVC_ACTIVE == 1 ]]; }
+_wget() {
+    printf '%s\\n' "$*" >"$URL_LOG"
+    printf '%s\\n' "$HEALTH_BODY"
+}
+is_systemd=1
+is_audit_name=sing-box-audit
+audit_service_is_ready "$LISTEN" "$PORT"
+'''
+        url_log = self.root / "health.log"
+        ok = self.run_shell(
+            script, LISTEN="0.0.0.0", PORT="9091", SVC_ACTIVE="1",
+            HEALTH_BODY='{"ok":true}', URL_LOG=url_log.as_posix(),
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("http://127.0.0.1:9091/api/health", url_log.read_text(encoding="utf-8"))
+        inactive = self.run_shell(
+            script, LISTEN="127.0.0.1", PORT="9091", SVC_ACTIVE="0",
+            HEALTH_BODY='{"ok":true}', URL_LOG=url_log.as_posix(),
+        )
+        self.assertNotEqual(inactive.returncode, 0)
+
     def test_update_preserves_stopped_service_and_rolls_back_failed_restart(self):
         for module in ("src/download.sh", "install.sh"):
             for directory in (False, True):
@@ -503,6 +554,30 @@ acl_render_nft
         self.assertNotIn("policy drop", rules)
         self.assertNotIn("flush ruleset", rules)
         self.assertNotIn("203.0.113.7", rules.split("ip6 saddr")[1].split("\n")[0])
+
+    def test_nftables_rules_handle_single_stack_and_multiple_ips(self):
+        self.write_state(["203.0.113.7", "198.51.100.0/24"])
+        self.write_inbound("reality-8443.json", "vless", 8443)
+        script = self.acl_script('''
+acl_state_load
+acl_collect_ports
+acl_render_nft
+''')
+        result = self.run_acl(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rules = result.stdout
+        self.assertIn("tcp dport { 8443 } ip saddr { 203.0.113.7,198.51.100.0/24 } accept", rules)
+        self.assertIn("udp dport { 8443 } ip saddr { 203.0.113.7,198.51.100.0/24 } accept", rules)
+        self.assertNotIn("ip6 saddr", rules)
+        self.assertNotIn("{  }", rules)
+
+        self.write_state(["2001:db8::1", "2001:db8::/32"])
+        result6 = self.run_acl(script)
+        self.assertEqual(result6.returncode, 0, result6.stderr)
+        rules6 = result6.stdout
+        self.assertIn("tcp dport { 8443 } ip6 saddr { 2001:db8::1,2001:db8::/32 } accept", rules6)
+        self.assertNotIn("ip saddr", rules6)
+        self.assertNotIn("{  }", rules6)
 
     def test_iptables_rules_are_chain_scoped_and_skip_other_family(self):
         self.write_state(["203.0.113.7", "2001:db8::/32"])
