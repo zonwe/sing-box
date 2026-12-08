@@ -104,14 +104,24 @@ sing-box acl uninstall  # 连同配置目录一起清除
 
 ```text
 table inet nftables_singbox_acl {
+    set ports {
+        type inet_service
+        elements = { 443, 8443 }
+    }
+    set allow_v4 {
+        type ipv4_addr
+        flags interval
+        auto-merge
+        elements = { 203.0.113.7 }
+    }
     chain input {
         type filter hook input priority filter; policy accept;
         ct state established,related accept
         iifname "lo" accept
-        tcp dport { 443 8443 } ip saddr { 203.0.113.7 } accept
-        ...
-        tcp dport { 443 8443 } drop
-        udp dport { 443 8443 } drop
+        tcp dport @ports ip saddr @allow_v4 accept
+        udp dport @ports ip saddr @allow_v4 accept
+        tcp dport @ports drop
+        udp dport @ports drop
     }
 }
 ```
@@ -131,8 +141,8 @@ table inet nftables_singbox_acl {
 
 | 后端 | 说明 |
 | --- | --- |
-| `nft`（默认优先） | 独立表，单次事务原子生效，卸载一条命令删除 |
-| `iptables-legacy` | 独立链 `SB_ACL`，同时写入 IPv4 和 IPv6，插到 INPUT 首位 |
+| `nft`（默认优先） | 独立表 + 命名集合（`flags interval; auto-merge`），单次事务原子生效，卸载一条命令删除 |
+| `iptables-legacy` | 独立链 `SB_ACL`，同时写入 IPv4 和 IPv6，插到 INPUT 首位；若系统已安装且内核支持 `ipset`，优先使用 `hash:net` 集合并原子 `swap`（`SB_ACL` 保持常量条数），否则平滑回退 `iptables-restore -w -n` |
 
 `acl backend` 可显式指定；`auto` 会优先使用 `nft`。
 

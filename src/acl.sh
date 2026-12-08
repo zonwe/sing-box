@@ -8,40 +8,169 @@
 
 acl_table=nftables_singbox_acl
 acl_chain=SB_ACL
-acl_state_dir=$is_core_dir/acl
-acl_state=$acl_state_dir/config.json
-acl_rules=$acl_state_dir/rules.nft
 acl_service=sing-box-acl
 acl_comment='singbox-acl'
 acl_rollback_delay=300
+acl_ipset_v4=sb_acl_v4
+acl_ipset_v6=sb_acl_v6
 
-acl_state_load() {
-    acl_enabled=false
-    acl_backend=auto
-    acl_allow=()
-    [[ -f $acl_state ]] || return 0
-    acl_enabled=$(jq -r '.enabled // false' "$acl_state" 2>/dev/null)
-    acl_backend=$(jq -r '.backend // "auto"' "$acl_state" 2>/dev/null)
-    acl_tmp_allow=
-    while read -r acl_tmp_allow; do
-        acl_tmp_allow=$(acl_trim "$acl_tmp_allow")
-        [[ $acl_tmp_allow ]] && acl_allow+=("$acl_tmp_allow")
-    done < <(jq -r '(.allow // [])[]' "$acl_state" 2>/dev/null)
-    unset acl_tmp_allow
-    [[ $acl_backend ]] || acl_backend=auto
+# 根据 is_core_dir 计算状态与规则文件路径, 避免 standalone 入口冻结为 /acl.
+acl_init_paths() {
+    [[ $is_core_dir ]] || return 0
+    acl_state_dir=$is_core_dir/acl
+    acl_state=$acl_state_dir/config.json
+    acl_config_file=$acl_state
+    acl_rules=$acl_state_dir/rules.nft
+    acl_nft_file=$acl_rules
+    acl_lock_file=$acl_state_dir/.lock
+    acl_rollback_file_path=$acl_state_dir/rollback
+}
+acl_init_paths
+
+acl_init_caddy() {
+    local caddy_service= tmp_https_port=
+    is_https_port=${is_https_port:-443}
+    is_http_port=${is_http_port:-80}
+    if [[ $is_systemd ]]; then
+        if [[ -f /etc/systemd/system/caddy.service || -f /lib/systemd/system/caddy.service ]] ||
+            systemctl list-unit-files caddy.service &>/dev/null; then
+            caddy_service=1
+        fi
+    elif [[ $is_openrc ]]; then
+        [[ -f /etc/init.d/caddy ]] && caddy_service=1
+    fi
+    if [[ -f $is_caddy_bin && -d $is_caddy_dir && ( $caddy_service || -f $is_caddyfile ) ]]; then
+        is_caddy=1
+        if [[ -f $is_caddyfile ]]; then
+            tmp_https_port=$(awk '/^[[:space:]]*https_port[[:space:]]+[0-9]+/ {print $2; exit}' "$is_caddyfile" 2>/dev/null)
+            [[ $tmp_https_port =~ ^[0-9]+$ && 10#$tmp_https_port -ge 1 && 10#$tmp_https_port -le 65535 ]] && is_https_port=$((10#$tmp_https_port))
+        fi
+    fi
 }
 
-acl_state_save() {
-    local content tmp
+# 串行化状态读写与防火墙操作; 优先使用 flock, 不可用时退回带超时的 mkdir 锁.
+acl_lock_run() {
+    local lock_file lock_dir deadline=30 waited=0 holder_pid result
+    [[ $acl_state_dir && $acl_state_dir != /acl ]] || acl_init_paths
+    [[ $acl_state_dir ]] || return 1
     mkdir -p "$acl_state_dir" && chmod 700 "$acl_state_dir" || return 1
-    content=$(jq -n --argjson enabled "$acl_enabled" --arg backend "$acl_backend" \
-        --args '{enabled: $enabled, backend: $backend, allow: [$ARGS.positional]}' "${acl_allow[@]}") || return 1
+    if [[ $acl_lock_held == 1 ]]; then
+        "$@"
+        return $?
+    fi
+    lock_file=${acl_lock_file:-$acl_state_dir/.lock}
+    if type -P flock &>/dev/null; then
+        # 兼容清理历史遗留的同名 .lock 目录(仅当无存活持有者时).
+        if [[ -d $lock_file ]]; then
+            holder_pid=$(cat "$lock_file/pid" 2>/dev/null)
+            if [[ ! $holder_pid || ! $holder_pid =~ ^[0-9]+$ || ! -d /proc/$holder_pid ]]; then
+                rm -rf "$lock_file" 2>/dev/null
+            fi
+        fi
+        if [[ ! -d $lock_file ]]; then
+            (
+                exec 9>"$lock_file" || exit 1
+                flock -w "$deadline" 9 || {
+                    warn "等待白名单锁超时 (${deadline}s)."
+                    exit 1
+                }
+                acl_lock_held=1
+                "$@"
+            )
+            return $?
+        fi
+    fi
+    lock_dir="$acl_state_dir/.lock.d"
+    while ! mkdir "$lock_dir" &>/dev/null; do
+        if [[ -f $lock_dir/pid ]]; then
+            holder_pid=$(cat "$lock_dir/pid" 2>/dev/null)
+            if [[ $holder_pid =~ ^[0-9]+$ && ! -d /proc/$holder_pid ]]; then
+                rm -rf "$lock_dir" 2>/dev/null
+                continue
+            fi
+        fi
+        ((waited++))
+        if ((waited >= deadline)); then
+            warn "等待白名单锁超时 (${deadline}s)."
+            return 1
+        fi
+        sleep 1
+    done
+    printf '%s\n' "$$" >"$lock_dir/pid" 2>/dev/null
+    (
+        trap 'rm -rf "$lock_dir" 2>/dev/null' EXIT INT TERM
+        acl_lock_held=1
+        "$@"
+    )
+    result=$?
+    rm -rf "$lock_dir" 2>/dev/null
+    return $result
+}
+
+acl_state_load() {
+    local meta= line
+    [[ $acl_state_dir && $acl_state_dir != /acl ]] || acl_init_paths
+    acl_enabled=false
+    acl_backend=auto
+    acl_ignore_conflicts=false
+    acl_allow=()
+    [[ -f $acl_state ]] || return 0
+    # 单次 jq 读取标量与 allow, 并用 flatten 兼容历史二维数组 [[...]] 畸形状态.
+    while IFS= read -r line; do
+        if [[ ! $meta ]]; then
+            meta=$line
+            IFS=$'\t' read -r acl_enabled acl_backend acl_ignore_conflicts <<<"$meta"
+            continue
+        fi
+        [[ $line ]] && acl_allow+=("$line")
+    done < <(jq -r '
+        ([
+            ((.enabled // false) | tostring),
+            ((.backend // "auto") | if type == "string" and length > 0 then . else "auto" end),
+            ((.ignore_conflicts // false) | tostring)
+        ] | @tsv),
+        ((.allow // []) | flatten[] | select(type == "string") | gsub("^\\s+|\\s+$"; "") | select(length > 0))
+    ' "$acl_state" 2>/dev/null)
+    [[ $acl_enabled == true ]] || acl_enabled=false
+    [[ $acl_backend ]] || acl_backend=auto
+    [[ $acl_ignore_conflicts == true ]] || acl_ignore_conflicts=false
+}
+
+_acl_state_save_locked() {
+    local content tmp enabled_json=false ignore_json=false
+    [[ $acl_enabled == true ]] && enabled_json=true
+    [[ $acl_ignore_conflicts == true ]] && ignore_json=true
+    mkdir -p "$acl_state_dir" && chmod 700 "$acl_state_dir" || return 1
+    # 通过 stdin 传入 allow 列表, 避免 jq --args 二维嵌套与 ARG_MAX 限制.
+    content=$(
+        if ((${#acl_allow[@]} > 0)); then
+            printf '%s\n' "${acl_allow[@]}"
+        fi | jq -Rn \
+            --argjson enabled "$enabled_json" \
+            --arg backend "${acl_backend:-auto}" \
+            --argjson ignore_conflicts "$ignore_json" '
+            {
+                enabled: $enabled,
+                backend: $backend,
+                allow: [inputs | select(length > 0)]
+            } + (if $ignore_conflicts then {ignore_conflicts: true} else {} end)
+        '
+    ) || return 1
     tmp=$(mktemp "$acl_state_dir/.config.XXXXXX") || return 1
+    chmod 600 "$tmp" || {
+        rm -f "$tmp"
+        return 1
+    }
     printf '%s\n' "$content" >"$tmp" || {
         rm -f "$tmp"
         return 1
     }
-    chmod 600 "$tmp" && mv -f "$tmp" "$acl_state"
+    mv -f "$tmp" "$acl_state"
+}
+
+acl_state_save() {
+    [[ $acl_state_dir && $acl_state_dir != /acl ]] || acl_init_paths
+    acl_lock_run _acl_state_save_locked
 }
 
 acl_require_root() {
@@ -56,39 +185,111 @@ acl_trim() {
     printf '%s' "$value"
 }
 
-# ipv4 | ipv6 | none
+# ipv4 | ipv6 | none | invalid (纯 Bash, 避免每条 CIDR fork grep)
 acl_addr_family() {
-    local value=$1 part
+    local value=$1 addr prefix part i left right has_double=0 count=0 max_groups=8 v4_tail
+    local -a groups=()
     [[ $value ]] || {
         echo none
         return
     }
-    if [[ $(grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}(\/[0-9]{1,2})?$' <<<"$value") ]]; then
-        IFS=/ read -r value part <<<"$value"
-        [[ $part && ( $part -lt 0 || $part -gt 32 ) ]] && {
-            echo invalid
-            return
-        }
-        IFS=. read -r -a acl_tmp_octets <<<"$value"
-        for part in "${acl_tmp_octets[@]}"; do
-            [[ $part =~ ^[0-9]{1,3}$ && ${#part} -le 3 && $part -le 255 ]] || {
-                unset acl_tmp_octets
+    if [[ $value =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?$ ]]; then
+        prefix=${BASH_REMATCH[6]}
+        for i in 1 2 3 4; do
+            part=${BASH_REMATCH[$i]}
+            # 使用 10# 防止 08/09 触发八进制算术报错, 同时拒绝多位前导零.
+            if [[ $part == 0?* ]] || ((10#$part > 255)); then
                 echo invalid
                 return
-            }
+            fi
         done
-        unset acl_tmp_octets
+        if [[ $prefix ]] && ((10#$prefix < 0 || 10#$prefix > 32)); then
+            echo invalid
+            return
+        fi
         echo ipv4
         return
     fi
-    if [[ $value == *:* && $(grep -E '^[0-9a-fA-F:]+(\/[0-9]{1,3})?$' <<<"$value") ]]; then
-        IFS=/ read -r value part <<<"$value"
-        [[ $part && ( $part -lt 0 || $part -gt 128 ) ]] && {
+    if [[ $value == *:* && $value =~ ^([0-9a-fA-F:.]+)(/([0-9]{1,3}))?$ ]]; then
+        addr=${BASH_REMATCH[1]}
+        prefix=${BASH_REMATCH[3]}
+        if [[ $prefix ]] && ((10#$prefix < 0 || 10#$prefix > 128)); then
             echo invalid
             return
+        fi
+        # 拒绝 :::、单冒号开头/结尾以及多个 ::.
+        if [[ $addr == *:::* ]] ||
+            [[ $addr == :* && $addr != ::* ]] ||
+            [[ $addr == *: && $addr != *:: ]]; then
+            echo invalid
+            return
+        fi
+        # 支持 IPv4 映射尾部 (如 ::ffff:192.0.2.1、::192.0.2.1), 占 2 个 16-bit 组.
+        if [[ $addr == *.* ]]; then
+            if [[ $addr =~ ^([0-9a-fA-F:]+):([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+                for i in 2 3 4 5; do
+                    part=${BASH_REMATCH[$i]}
+                    if [[ $part == 0?* ]] || ((10#$part > 255)); then
+                        echo invalid
+                        return
+                    fi
+                done
+                addr=${BASH_REMATCH[1]}
+                # 若原地址为 ::192.0.2.1 或 2001:db8::192.0.2.1, 补回被分隔符吃掉的冒号.
+                [[ $addr == *: ]] && addr="${addr}:"
+                max_groups=6
+            else
+                echo invalid
+                return
+            fi
+        fi
+        if [[ $addr == *::* ]]; then
+            has_double=1
+            left=${addr%%::*}
+            right=${addr#*::}
+            [[ $right == *::* ]] && {
+                echo invalid
+                return
+            }
+            if [[ $left ]]; then
+                IFS=: read -r -a groups <<<"$left"
+                for part in "${groups[@]}"; do
+                    [[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || {
+                        echo invalid
+                        return
+                    }
+                    ((count++))
+                done
+            fi
+            if [[ $right ]]; then
+                IFS=: read -r -a groups <<<"$right"
+                for part in "${groups[@]}"; do
+                    [[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || {
+                        echo invalid
+                        return
+                    }
+                    ((count++))
+                done
+            fi
+            ((count < max_groups)) && {
+                echo ipv6
+                return
+            }
+            echo invalid
+            return
+        fi
+        IFS=: read -r -a groups <<<"$addr"
+        for part in "${groups[@]}"; do
+            [[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || {
+                echo invalid
+                return
+            }
+            ((count++))
+        done
+        ((count == max_groups)) && {
+            echo ipv6
+            return
         }
-        echo ipv6
-        return
     fi
     echo invalid
 }
@@ -140,25 +341,78 @@ acl_del_entry() {
     msg "\n已从白名单移除: $(_yellow "$value")"
 }
 
+acl_nft_usable() {
+    type -P nft &>/dev/null || return 1
+    [[ $EUID != 0 ]] && return 0
+    nft list tables &>/dev/null
+}
+
+acl_iptables_bin() {
+    local ipver=$1 kind=${2:-base} legacy plain
+    if [[ $ipver == 4 ]]; then
+        [[ $kind == restore ]] && { legacy=iptables-legacy-restore; plain=iptables-restore; } || { legacy=iptables-legacy; plain=iptables; }
+    else
+        [[ $kind == restore ]] && { legacy=ip6tables-legacy-restore; plain=ip6tables-restore; } || { legacy=ip6tables-legacy; plain=ip6tables; }
+    fi
+    if [[ $acl_backend == iptables-legacy ]]; then
+        if declare -F "$legacy" &>/dev/null || type -P "$legacy" &>/dev/null; then
+            echo "$legacy"
+            return 0
+        fi
+    fi
+    if declare -F "$plain" &>/dev/null || type -P "$plain" &>/dev/null; then
+        echo "$plain"
+        return 0
+    fi
+    if declare -F "$legacy" &>/dev/null || type -P "$legacy" &>/dev/null; then
+        echo "$legacy"
+        return 0
+    fi
+    return 1
+}
+
+acl_ipv6_usable() {
+    local tool6 disable_flag=/proc/sys/net/ipv6/conf/all/disable_ipv6
+    tool6=$(acl_iptables_bin 6 base) || return 1
+    acl_iptables_bin 6 restore &>/dev/null || return 1
+    if [[ -r $disable_flag ]] && [[ $(cat "$disable_flag" 2>/dev/null) == 1 ]]; then
+        return 1
+    fi
+    [[ $tool6 ]]
+}
+
+acl_ipset_usable() {
+    if ! declare -F ipset &>/dev/null && ! type -P ipset &>/dev/null; then
+        return 1
+    fi
+    ipset list -n &>/dev/null
+}
+
 # 返回当前生效的防火墙后端: nft | iptables-legacy | none
 acl_backend_detect() {
     if [[ $acl_backend != auto ]]; then
-        type -P "$acl_backend" &>/dev/null && {
-            echo "$acl_backend"
-            return
-        }
-        err "找不到已配置的防火墙后端: $acl_backend"
+        case $acl_backend in
+        nft)
+            acl_nft_usable && {
+                echo nft
+                return
+            }
+            ;;
+        iptables-legacy)
+            if type -P iptables-legacy &>/dev/null || type -P iptables &>/dev/null; then
+                echo iptables-legacy
+                return
+            fi
+            ;;
+        esac
+        err "找不到或无法使用已配置的防火墙后端: $acl_backend"
     fi
-    if type -P nft &>/dev/null && [[ ! $(grep -qs '' /proc/net/ip_tables_names) ]]; then
+    if acl_nft_usable; then
         # 同时存在 iptables-nft 时 nft 依然可用, 两者都写入 nf_tables.
         echo nft
         return
     fi
-    if type -P nft &>/dev/null; then
-        echo nft
-        return
-    fi
-    if type -P iptables &>/dev/null; then
+    if type -P iptables-legacy &>/dev/null || type -P iptables &>/dev/null; then
         echo iptables-legacy
         return
     fi
@@ -211,8 +465,11 @@ acl_check_conflicts() {
     esac
     [[ $backend == nft ]] || return 0
     # 其他工具在 input hook 上的 drop 策略会让本模块的 accept 失效 (accept 不是最终裁决).
-    hook=$(nft -a list chains 2>/dev/null | grep -E 'hook input' | grep -v "table inet $acl_table" | awk '{for (i = 1; i <= NF; i++) if ($i == "policy") print $(i + 1)}' | sort -u)
-    [[ $hook == *drop* ]] && {
+    hook=$(nft -a list chains 2>/dev/null | awk -v own="inet $acl_table" '
+        /^table / { tbl = $2 " " $3 }
+        tbl != own && /hook input/ && /policy drop/ { print "drop"; exit }
+    ')
+    [[ $hook == drop ]] && {
         [[ $assume_yes ]] && {
             warn "存在 policy drop 的 input 链, 白名单客户端可能仍被其他防火墙规则拒绝."
             return 0
@@ -224,31 +481,86 @@ acl_check_conflicts() {
     return 0
 }
 
+# 从 Caddy 单站点配置文件提取顶层 <host>:<port> 监听端口 (跳过 HTTP-01 端口).
+acl_collect_caddy_site_ports() {
+    local conf_dir=$1 http_port=${is_http_port:-80} conf_file line header token port
+    [[ $conf_dir && -d $conf_dir ]] || return 0
+    for conf_file in "$conf_dir"/*.conf; do
+        [[ -f $conf_file ]] || continue
+        while IFS= read -r line; do
+            line=${line//$'\r'/}
+            # 仅解析顶层站点块头(非缩进、非注释、以 { 结尾), 避免误抓 reverse_proxy 回环端口.
+            [[ $line == [[:space:]]* || $line == \#* || ! $line ]] && continue
+            header=${line%%#*}
+            header=${header%"${header##*[![:space:]]}"}
+            [[ $header == *\{ ]] || continue
+            header=${header%\{}
+            header=${header//,/ }
+            for token in $header; do
+                [[ ${token,,} == http://* ]] && continue
+                token=${token#https://}
+                token=${token#HTTPS://}
+                if [[ $token =~ :([0-9]{1,5})$ ]]; then
+                    port=$((10#${BASH_REMATCH[1]}))
+                    if ((port >= 1 && port <= 65535 && port != http_port)); then
+                        acl_ports+=("$port")
+                    fi
+                fi
+            done
+        done <"$conf_file"
+    done
+}
+
 # 解析出需要保护的端口, 结果放入 acl_ports
 acl_collect_ports() {
     acl_ports=()
     acl_ports_skipped=()
-    local file type listen port
+    local -a json_files=()
+    local file type listen port raw_rows= file_rows= jq_filter
     for file in "$is_conf_dir"/*.json; do
-        [[ -f $file ]] || continue
-        type=$(jq -r '.inbounds[0].type // empty' "$file" 2>/dev/null)
-        port=$(jq -r '.inbounds[0].listen_port // empty' "$file" 2>/dev/null)
-        listen=$(jq -r '.inbounds[0].listen // empty' "$file" 2>/dev/null)
-        [[ $port =~ ^[0-9]+$ && $port -ge 1 && $port -le 65535 ]] || continue
-        case $type in
-        tun | redirect | tproxy) continue ;;
-        esac
-        if [[ $listen == 127.* || $listen == localhost || $listen == ::1 ]]; then
-            # 这类入站只接受本机(通常是 Caddy)连接, 在它上面套来源白名单是无效且有害的.
-            acl_ports_skipped+=("$port")
-            continue
-        fi
-        acl_ports+=("$port")
+        [[ -f $file ]] && json_files+=("$file")
     done
-    # Caddy 前置的配置由 Caddy 监听公开端口, 保护这些端口才有意义.
+    if ((${#json_files[@]} > 0)); then
+        # 用 "-" 占位空字段, 防止 Bash IFS=$'\t' read 折叠前导/连续 Tab 导致列错位.
+        jq_filter='
+            .inbounds[]? |
+            [
+                ((.type // "") | tostring | if length > 0 then . else "-" end),
+                ((.listen_port // "") | tostring | if length > 0 then . else "-" end),
+                ((.listen // "") | tostring | if length > 0 then . else "-" end)
+            ] | @tsv
+        '
+        # 优先单次 jq 扫描全部配置文件; 若个别 JSON 损坏则回退逐文件容错, 避免漏掉后续有效端口.
+        if ! raw_rows=$(jq -r "$jq_filter" "${json_files[@]}" 2>/dev/null); then
+            raw_rows=
+            for file in "${json_files[@]}"; do
+                if file_rows=$(jq -r "$jq_filter" "$file" 2>/dev/null); then
+                    [[ $file_rows ]] && raw_rows+="${file_rows}"$'\n'
+                fi
+            done
+        fi
+        while IFS=$'\t' read -r type port listen; do
+            [[ $port =~ ^[0-9]+$ ]] || continue
+            port=$((10#$port))
+            ((port >= 1 && port <= 65535)) || continue
+            case $type in
+            tun | redirect | tproxy) continue ;;
+            esac
+            if [[ $listen == 127.* || $listen == localhost || $listen == ::1 || $listen == ::ffff:127.* ]]; then
+                # 这类入站只接受本机(通常是 Caddy)连接, 在它上面套来源白名单是无效且有害的.
+                acl_ports_skipped+=("$port")
+                continue
+            fi
+            acl_ports+=("$port")
+        done <<<"$raw_rows"
+    fi
+    # Caddy 前置的配置由 Caddy 监听公开端口, 保护这些端口(含单站点自定义端口)才有意义.
     # HTTP 端口必须保持开放, 否则 Let's Encrypt 的 HTTP-01 校验无法完成, 证书续签会失败.
-    if [[ $is_caddy && $is_https_port ]]; then
-        acl_ports+=("$is_https_port")
+    if [[ $is_caddy ]]; then
+        if [[ $is_https_port =~ ^[0-9]+$ ]] && ((10#$is_https_port >= 1 && 10#$is_https_port <= 65535)); then
+            acl_ports+=("$((10#$is_https_port))")
+        fi
+        acl_collect_caddy_site_ports "$is_caddy_conf"
     fi
     [[ ${#acl_ports[@]} -eq 0 ]] || IFS=$'\n' readarray -t acl_ports <<<"$(printf '%s\n' "${acl_ports[@]}" | sort -n -u)"
     [[ ${#acl_ports_skipped[@]} -eq 0 ]] || IFS=$'\n' readarray -t acl_ports_skipped <<<"$(printf '%s\n' "${acl_ports_skipped[@]}" | sort -n -u)"
@@ -274,66 +586,159 @@ acl_join_ports() {
     echo "$*"
 }
 
-# 生成 nftables 规则文件内容
+# 按 iptables multiport 上限(15 个端口)切片, 结果放入 acl_tmp_port_chunks (0 fork).
+acl_port_chunks() {
+    local i total=${#acl_ports[@]} chunk
+    acl_tmp_port_chunks=()
+    for ((i = 0; i < total; i += 15)); do
+        chunk=$(acl_join_ports "${acl_ports[@]:i:15}")
+        [[ $chunk ]] && acl_tmp_port_chunks+=("$chunk")
+    done
+}
+
+# 生成 nftables 规则文件内容 (使用命名集合 + flags interval + auto-merge)
 acl_render_nft() {
     local cidr family ports list4 list6
     local -a allow4=() allow6=()
+    local -A seen4=() seen6=()
     ports=$(acl_join_ports "${acl_ports[@]}")
     for cidr in "${acl_allow[@]}"; do
         family=$(acl_addr_family "$cidr")
         case $family in
-        ipv4) allow4+=("$cidr") ;;
-        ipv6) allow6+=("$cidr") ;;
+        ipv4)
+            [[ ${seen4["$cidr"]} ]] && continue
+            seen4["$cidr"]=1
+            allow4+=("$cidr")
+            ;;
+        ipv6)
+            [[ ${seen6["$cidr"]} ]] && continue
+            seen6["$cidr"]=1
+            allow6+=("$cidr")
+            ;;
         esac
     done
+    ((${#allow4[@]} + ${#allow6[@]} > 0)) || {
+        err "白名单中没有有效的 IPv4/IPv6 条目, 已中止生成规则."
+        return 1
+    }
     {
         echo "# generated by $is_core acl"
         echo "table inet $acl_table {"
+        echo "    set ports {"
+        echo "        type inet_service"
+        echo "        elements = { $ports }"
+        echo "    }"
+        if ((${#allow4[@]} > 0)); then
+            list4=$(acl_join_ports "${allow4[@]}")
+            echo "    set allow_v4 {"
+            echo "        type ipv4_addr"
+            echo "        flags interval"
+            echo "        auto-merge"
+            echo "        elements = { $list4 }"
+            echo "    }"
+        fi
+        if ((${#allow6[@]} > 0)); then
+            list6=$(acl_join_ports "${allow6[@]}")
+            echo "    set allow_v6 {"
+            echo "        type ipv6_addr"
+            echo "        flags interval"
+            echo "        auto-merge"
+            echo "        elements = { $list6 }"
+            echo "    }"
+        fi
         echo "    chain input {"
         echo "        type filter hook input priority filter; policy accept;"
         echo "        ct state established,related accept"
         echo "        iifname \"lo\" accept"
-        if [[ ${#allow4[@]} -gt 0 ]]; then
-            list4=$(acl_join_ports "${allow4[@]}")
-            echo "        tcp dport { $ports } ip saddr { $list4 } accept"
+        if ((${#allow4[@]} > 0)); then
+            echo "        tcp dport @ports ip saddr @allow_v4 accept"
+            echo "        udp dport @ports ip saddr @allow_v4 accept"
         fi
-        if [[ ${#allow6[@]} -gt 0 ]]; then
-            list6=$(acl_join_ports "${allow6[@]}")
-            echo "        tcp dport { $ports } ip6 saddr { $list6 } accept"
+        if ((${#allow6[@]} > 0)); then
+            echo "        tcp dport @ports ip6 saddr @allow_v6 accept"
+            echo "        udp dport @ports ip6 saddr @allow_v6 accept"
         fi
-        if [[ ${#allow4[@]} -gt 0 ]]; then
-            echo "        udp dport { $ports } ip saddr { $list4 } accept"
-        fi
-        if [[ ${#allow6[@]} -gt 0 ]]; then
-            echo "        udp dport { $ports } ip6 saddr { $list6 } accept"
-        fi
-        echo "        tcp dport { $ports } drop"
-        echo "        udp dport { $ports } drop"
+        echo "        tcp dport @ports drop"
+        echo "        udp dport @ports drop"
         echo "    }"
         echo "}"
     }
 }
 
-# 生成 iptables/ip6tables 规则文件内容 (单栈, 由 ipver 决定)
+# 生成 ipset 原子加载脚本 (临时集合 restore + swap)
+acl_render_ipset() {
+    local ipver=$1 set_name tmp_name inet_family cidr family maxelem=65536
+    local -a entries=()
+    local -A seen=()
+    if [[ $ipver == 4 ]]; then
+        set_name=$acl_ipset_v4
+        inet_family=inet
+    else
+        set_name=$acl_ipset_v6
+        inet_family=inet6
+    fi
+    tmp_name="${set_name}_tmp"
+    for cidr in "${acl_allow[@]}"; do
+        family=$(acl_addr_family "$cidr")
+        [[ $ipver == 4 && $family != ipv4 ]] && continue
+        [[ $ipver == 6 && $family != ipv6 ]] && continue
+        [[ ${seen["$cidr"]} ]] && continue
+        seen["$cidr"]=1
+        entries+=("$cidr")
+    done
+    if ((${#entries[@]} * 2 > maxelem)); then
+        maxelem=$((${#entries[@]} * 2))
+    fi
+    echo "create $set_name hash:net family $inet_family maxelem $maxelem -exist"
+    echo "create $tmp_name hash:net family $inet_family maxelem $maxelem -exist"
+    echo "flush $tmp_name"
+    for cidr in "${entries[@]}"; do
+        echo "add $tmp_name $cidr -exist"
+    done
+    echo "swap $tmp_name $set_name"
+    echo "destroy $tmp_name"
+}
+
+# 生成 iptables/ip6tables 规则文件内容 (单栈; 第 2 参数为 1 时使用 ipset 常量规则)
 acl_render_iptables() {
-    local ipver=$1 cidr family ports entry
-    ports=$(acl_join_ports "${acl_ports[@]}" | tr ' ' '\n')
+    local ipver=$1 use_ipset=$2 cidr family entry set_name has_entries=0
+    local -A seen=()
+    acl_port_chunks
+    [[ $ipver == 4 ]] && set_name=$acl_ipset_v4 || set_name=$acl_ipset_v6
     {
         echo "*filter"
         echo ":$acl_chain - [0:0]"
         echo "-A $acl_chain -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
         echo "-A $acl_chain -i lo -j ACCEPT"
-        for cidr in "${acl_allow[@]}"; do
-            family=$(acl_addr_family "$cidr")
-            [[ $ipver == 4 && $family != ipv4 ]] && continue
-            [[ $ipver == 6 && $family != ipv6 ]] && continue
-            # iptables 的 -s a,b 会展开成多条规则, 这里每条 CIDR 单独一行; multiport 上限 15 个端口.
-            for entry in $(printf '%s\n' $ports | xargs -n15); do
-                echo "-A $acl_chain -s $cidr -p tcp -m multiport --dports $entry -j ACCEPT"
-                echo "-A $acl_chain -s $cidr -p udp -m multiport --dports $entry -j ACCEPT"
+        if [[ $use_ipset == 1 ]]; then
+            for cidr in "${acl_allow[@]}"; do
+                family=$(acl_addr_family "$cidr")
+                if [[ ( $ipver == 4 && $family == ipv4 ) || ( $ipver == 6 && $family == ipv6 ) ]]; then
+                    has_entries=1
+                    break
+                fi
             done
-        done
-        for entry in $(printf '%s\n' $ports | xargs -n15); do
+            if [[ $has_entries == 1 ]]; then
+                for entry in "${acl_tmp_port_chunks[@]}"; do
+                    echo "-A $acl_chain -m set --match-set $set_name src -p tcp -m multiport --dports $entry -j ACCEPT"
+                    echo "-A $acl_chain -m set --match-set $set_name src -p udp -m multiport --dports $entry -j ACCEPT"
+                done
+            fi
+        else
+            for cidr in "${acl_allow[@]}"; do
+                family=$(acl_addr_family "$cidr")
+                [[ $ipver == 4 && $family != ipv4 ]] && continue
+                [[ $ipver == 6 && $family != ipv6 ]] && continue
+                [[ ${seen["$cidr"]} ]] && continue
+                seen["$cidr"]=1
+                # multiport 上限 15 个端口, 已在循环外通过纯 Bash 切片完成.
+                for entry in "${acl_tmp_port_chunks[@]}"; do
+                    echo "-A $acl_chain -s $cidr -p tcp -m multiport --dports $entry -j ACCEPT"
+                    echo "-A $acl_chain -s $cidr -p udp -m multiport --dports $entry -j ACCEPT"
+                done
+            done
+        fi
+        for entry in "${acl_tmp_port_chunks[@]}"; do
             echo "-A $acl_chain -p tcp -m multiport --dports $entry -j DROP"
             echo "-A $acl_chain -p udp -m multiport --dports $entry -j DROP"
         done
@@ -345,21 +750,25 @@ acl_render_iptables() {
 acl_write_rules() {
     local content=$1 tmp
     tmp=$(mktemp "$acl_state_dir/.rules.XXXXXX") || return 1
+    chmod 600 "$tmp" || {
+        rm -f "$tmp"
+        return 1
+    }
     printf '%s\n' "$content" >"$tmp" || {
         rm -f "$tmp"
         return 1
     }
-    chmod 600 "$tmp" && mv -f "$tmp" "$acl_rules"
+    mv -f "$tmp" "$acl_rules"
 }
 
 acl_nft_apply() {
-    local content
+    local content check_err
     content=$(acl_render_nft) || return 1
-    # 先做语法校验, 避免把半成品规则送进内核.
-    printf '%s\n' "$content" | nft -c -f - &>/dev/null || {
-        err "生成的 nftables 规则未通过语法校验, 未改动防火墙."
+    # 先做语法校验, 避免把半成品规则送进内核, 失败时保留错误输出便于排障.
+    if ! check_err=$(printf '%s\n' "$content" | nft -c -f - 2>&1); then
+        err "生成的 nftables 规则未通过语法校验, 未改动防火墙.${check_err:+ ($check_err)}"
         return 1
-    }
+    fi
     acl_write_rules "$content" || return 1
     # 独立表整体重建: 不存在则新增, 存在则删除后重建, 单次事务原子生效.
     {
@@ -378,80 +787,149 @@ acl_nft_remove() {
 
 acl_iptables_chain_ok() {
     local exit_code
-    "$1" -w -C $acl_chain -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT &>/dev/null
+    "$1" -w -C "$acl_chain" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT &>/dev/null
     exit_code=$?
-    # 退出码 1 表示链不存在; 2 表示参数错误, 必须中止而不是当作"不存在".
+    # 退出码 1 表示链/规则不存在; 2 表示参数错误, 必须中止而不是当作"不存在".
     [[ $exit_code == 0 || $exit_code == 1 ]] || err "$1 无法检查规则链 (退出码 $exit_code), 未改动防火墙."
 }
 
 acl_iptables_apply() {
-    local ipver=$1 content tmp
-    content=$(acl_render_iptables "$ipver") || return 1
+    local ipver=$1 tool restore_tool content tmp use_ipset=0 ipset_script
+    tool=$(acl_iptables_bin "$ipver" base) || {
+        err "找不到 IPv${ipver} iptables 工具."
+        return 1
+    }
+    restore_tool=$(acl_iptables_bin "$ipver" restore) || {
+        err "找不到 IPv${ipver} iptables-restore 工具."
+        return 1
+    }
+    if acl_ipset_usable; then
+        ipset_script=$(acl_render_ipset "$ipver")
+        if printf '%s\n' "$ipset_script" | ipset restore -! &>/dev/null; then
+            use_ipset=1
+        fi
+    fi
+    "$tool" -w -N "$acl_chain" &>/dev/null
+    acl_iptables_chain_ok "$tool"
+    content=$(acl_render_iptables "$ipver" "$use_ipset") || return 1
     tmp=$(mktemp "$acl_state_dir/.iptables.XXXXXX") || return 1
+    chmod 600 "$tmp" || {
+        rm -f "$tmp"
+        return 1
+    }
     printf '%s\n' "$content" >"$tmp" || {
         rm -f "$tmp"
         return 1
     }
-    if [[ $ipver == 4 ]]; then
-        iptables -w -N $acl_chain &>/dev/null
-        acl_iptables_chain_ok iptables
-        # -n 只重建声明的链, 不动 INPUT 和其他链, 且是单次事务.
-        iptables-restore -w -n <"$tmp" || {
+    # -n 只重建声明的链, 不动 INPUT 和其他链; 若内核缺 xt_set 则平滑回退直写规则.
+    if ! "$restore_tool" -w -n <"$tmp" 2>/dev/null; then
+        if [[ $use_ipset == 1 ]]; then
+            content=$(acl_render_iptables "$ipver" 0) || {
+                rm -f "$tmp"
+                return 1
+            }
+            printf '%s\n' "$content" >"$tmp" || {
+                rm -f "$tmp"
+                return 1
+            }
+            "$restore_tool" -w -n <"$tmp" || {
+                rm -f "$tmp"
+                err "写入 $tool 规则失败."
+                return 1
+            }
+        else
             rm -f "$tmp"
-            err "写入 iptables 规则失败."
+            err "写入 $tool 规则失败."
             return 1
-        }
-        acl_iptables_jump iptables
-    else
-        ip6tables -w -N $acl_chain &>/dev/null
-        acl_iptables_chain_ok ip6tables
-        ip6tables-restore -w -n <"$tmp" || {
-            rm -f "$tmp"
-            err "写入 ip6tables 规则失败."
-            return 1
-        }
-        acl_iptables_jump ip6tables
+        fi
     fi
     rm -f "$tmp"
+    acl_iptables_jump "$tool"
+}
+
+acl_iptables_jump_indices() {
+    local tool=$1 line idx=0
+    acl_tmp_jump_indices=()
+    while IFS= read -r line; do
+        [[ $line == "-A INPUT "* ]] || continue
+        ((idx++))
+        if [[ $line =~ [[:space:]]-j[[:space:]]+${acl_chain}([[:space:]]|$) ]]; then
+            acl_tmp_jump_indices+=("$idx")
+        fi
+    done < <("$tool" -w -S INPUT 2>/dev/null)
 }
 
 acl_iptables_jump() {
-    local tool=$1
-    # 清掉历史跳转(可能是重复写入), 再插到 INPUT 首位.
-    while "$tool" -w -S INPUT 2>/dev/null | grep -q -- "-j $acl_chain"; do
-        "$tool" -w -D INPUT -j $acl_chain &>/dev/null || break
+    local tool=$1 i old_idx
+    acl_iptables_jump_indices "$tool"
+    # INPUT 第 1 条已是且仅此 1 条跳转时跳过, 避免无谓修改和绕过窗口.
+    if ((${#acl_tmp_jump_indices[@]} == 1 && acl_tmp_jump_indices[0] == 1)); then
+        return 0
+    fi
+    # 先在首位插入新跳转(优先附带 xt_comment, 不可用时回退无 comment), 再倒序删旧引用, 消除绕过窗口.
+    if ! "$tool" -w -m comment --help &>/dev/null ||
+        ! "$tool" -w -I INPUT 1 -m comment --comment "$acl_comment" -j "$acl_chain" &>/dev/null; then
+        "$tool" -w -I INPUT 1 -j "$acl_chain" || err "无法把 $acl_chain 插入 INPUT 链."
+    fi
+    for ((i = ${#acl_tmp_jump_indices[@]} - 1; i >= 0; i--)); do
+        old_idx=${acl_tmp_jump_indices[$i]}
+        "$tool" -w -D INPUT $((old_idx + 1)) &>/dev/null
     done
-    "$tool" -w -I INPUT 1 -m comment --comment "$acl_comment" -j $acl_chain || err "无法把 $acl_chain 插入 INPUT 链."
 }
 
 acl_iptables_remove() {
-    local tool
-    for tool in iptables ip6tables; do
-        type -P "$tool" &>/dev/null || continue
-        while "$tool" -w -S INPUT 2>/dev/null | grep -q -- "-j $acl_chain"; do
-            "$tool" -w -D INPUT -j $acl_chain &>/dev/null || break
+    local tool i
+    local -a tools=()
+    local -A seen_tools=()
+    for tool in iptables iptables-legacy ip6tables ip6tables-legacy; do
+        [[ ${seen_tools["$tool"]} ]] && continue
+        if declare -F "$tool" &>/dev/null || type -P "$tool" &>/dev/null; then
+            seen_tools["$tool"]=1
+            tools+=("$tool")
+        fi
+    done
+    for tool in "${tools[@]}"; do
+        acl_iptables_jump_indices "$tool"
+        for ((i = ${#acl_tmp_jump_indices[@]} - 1; i >= 0; i--)); do
+            "$tool" -w -D INPUT "${acl_tmp_jump_indices[$i]}" &>/dev/null
         done
         # 必须显式指定链名: 不带参数的 -F/-X 会清空整个表/删除所有自定义链.
-        "$tool" -w -F $acl_chain &>/dev/null
-        "$tool" -w -X $acl_chain &>/dev/null
+        "$tool" -w -F "$acl_chain" &>/dev/null
+        "$tool" -w -X "$acl_chain" &>/dev/null
     done
+    if declare -F ipset &>/dev/null || type -P ipset &>/dev/null; then
+        ipset destroy "$acl_ipset_v4" &>/dev/null
+        ipset destroy "${acl_ipset_v4}_tmp" &>/dev/null
+        ipset destroy "$acl_ipset_v6" &>/dev/null
+        ipset destroy "${acl_ipset_v6}_tmp" &>/dev/null
+    fi
     return 0
 }
 
 acl_apply_locked() {
-    local backend assume_yes=$1
+    local backend assume_yes=$1 effective_yes=
     acl_state_load
     acl_collect_ports
     acl_ports_ok || return 1
-    acl_check_conflicts "$assume_yes" || return 1
-    backend=$(acl_backend_detect)
+    backend=$(acl_backend_detect) || return 1
     [[ $backend == none ]] && err "未检测到 nft 或 iptables, 无法写入防火墙规则."
+    [[ $assume_yes || $acl_ignore_conflicts == true ]] && effective_yes=1
+    acl_check_conflicts "$effective_yes" "$backend" || return 1
     acl_print_ports
     if [[ $backend == nft ]]; then
         acl_nft_apply || return 1
     else
         acl_iptables_apply 4 || return 1
-        acl_iptables_apply 6 || return 1
+        if acl_ipv6_usable; then
+            # 子 shell 隔离 err() 的 exit 1, 确保 IPv6 任一步失败都能触发 IPv4 回滚.
+            if ! (acl_iptables_apply 6); then
+                warn "IPv6 规则写入失败, 正在回滚已应用的 IPv4 规则."
+                acl_iptables_remove
+                return 1
+            fi
+        else
+            warn "未检测到可用 ip6tables 或系统已禁用 IPv6, 已跳过 IPv6 白名单规则."
+        fi
     fi
     printf '%s\n' "$(date +%s) ${acl_ports[*]}" >"$acl_state_dir/applied.tmp" && mv -f "$acl_state_dir/applied.tmp" "$acl_state_dir/applied"
     chmod 600 "$acl_state_dir/applied" 2>/dev/null
@@ -459,37 +937,29 @@ acl_apply_locked() {
 }
 
 acl_apply() {
-    local assume_yes=$1 result
+    local assume_yes=$1
     acl_require_root
-    mkdir -p "$acl_state_dir" && chmod 700 "$acl_state_dir" || return 1
-    # 串行化应用过程, 避免开机单元与手动 sync 并发写入.
-    while ! mkdir "$acl_state_dir/.lock" &>/dev/null; do
-        [[ -f $acl_state_dir/.lock/pid ]] && [[ ! -d /proc/$(cat "$acl_state_dir/.lock/pid" 2>/dev/null) ]] && {
-            rm -rf "$acl_state_dir/.lock"
-            continue
-        }
-        sleep 1
-    done
-    echo $$ >"$acl_state_dir/.lock/pid"
-    # 子 shell 中执行, 保证任何提前退出都会释放锁
-    (acl_apply_locked "$assume_yes")
-    result=$?
-    rm -rf "$acl_state_dir/.lock"
-    return $result
+    [[ $acl_state_dir && $acl_state_dir != /acl ]] || acl_init_paths
+    acl_lock_run acl_apply_locked "$assume_yes"
+}
+
+_acl_remove_locked() {
+    local backend
+    acl_backend=$(jq -r '.backend // "auto"' "$acl_state" 2>/dev/null)
+    [[ $acl_backend ]] || acl_backend=auto
+    backend=$(acl_backend_detect 2>/dev/null)
+    if [[ $backend == nft ]] || type -P nft &>/dev/null; then
+        acl_nft_remove
+    fi
+    acl_iptables_remove
+    rm -f "$acl_state_dir/applied"
+    return 0
 }
 
 acl_remove() {
-    local backend
     acl_require_root
-    acl_backend=$(jq -r '.backend // "auto"' "$acl_state" 2>/dev/null)
-    [[ $acl_backend ]] || acl_backend=auto
-    backend=$(acl_backend_detect)
-    if [[ $backend == nft ]]; then
-        acl_nft_remove
-    fi
-    type -P iptables &>/dev/null && acl_iptables_remove
-    rm -f "$acl_state_dir/applied"
-    return 0
+    [[ $acl_state_dir && $acl_state_dir != /acl ]] || acl_init_paths
+    acl_lock_run _acl_remove_locked
 }
 
 acl_applied_ports() {
@@ -502,10 +972,9 @@ acl_service_install() {
 [Unit]
 Description=$is_core_name source IP allowlist
 DefaultDependencies=no
-After=local-fs.target systemd-modules-load.service
+After=local-fs.target systemd-modules-load.service nftables.service netfilter-persistent.service
 Before=network-pre.target sing-box.service
 Wants=network-pre.target
-PartOf=sing-box.service
 
 [Service]
 Type=oneshot
@@ -523,9 +992,16 @@ EOF
 
 name="$is_core_name source IP allowlist"
 description="$is_core_name source IP allowlist"
+extra_started_commands="reload"
 
 start() {
     ebegin "Applying $is_core_name allowlist"
+    /bin/bash $is_sh_dir/src/acl.sh apply
+    eend \$?
+}
+
+reload() {
+    ebegin "Reloading $is_core_name allowlist"
     /bin/bash $is_sh_dir/src/acl.sh apply
     eend \$?
 }
@@ -587,7 +1063,8 @@ acl_service_remove() {
 }
 
 acl_rollback_file() {
-    echo "$acl_state_dir/rollback"
+    [[ $acl_state_dir && $acl_state_dir != /acl ]] || acl_init_paths
+    echo "${acl_rollback_file_path:-$acl_state_dir/rollback}"
 }
 
 acl_rollback_active() {
@@ -595,32 +1072,59 @@ acl_rollback_active() {
 }
 
 acl_rollback_cancel() {
-    rm -f "$(acl_rollback_file)"
+    local file old_pid
+    file=$(acl_rollback_file)
+    if [[ -f $file ]]; then
+        read -r _ old_pid <"$file" 2>/dev/null
+        [[ $old_pid =~ ^[0-9]+$ ]] && kill "$old_pid" &>/dev/null
+        rm -f "$file"
+    fi
 }
 
 # 5 分钟内未确认则自动撤销, 避免把自己锁在服务器外面.
 acl_rollback_arm() {
-    local file
+    local file nonce timer_pid
     file=$(acl_rollback_file)
+    acl_rollback_cancel
     mkdir -p "$acl_state_dir" && chmod 700 "$acl_state_dir" || return 1
-    printf '%s\n' "$acl_rollback_delay" >"$file" || return 1
+    nonce="$(date +%s)-$$-$RANDOM"
+    printf '%s\n' "$nonce" >"$file" || return 1
     chmod 600 "$file"
-    (
-        setsid bash -c "
-            sleep $acl_rollback_delay
-            if [[ -f '$file' ]]; then
-                bash '$is_sh_dir/src/acl.sh' flush &>/dev/null
-                rm -f '$file'
+    setsid bash -c '
+        sleep "$1"
+        if [[ -f $2 ]]; then
+            read -r current_nonce _ <"$2" 2>/dev/null
+            if [[ $current_nonce == "$3" ]]; then
+                bash "$4/src/acl.sh" rollback &>/dev/null
+                rm -f "$2"
             fi
-        " &>/dev/null &
-    ) &>/dev/null
+        fi
+    ' _ "$acl_rollback_delay" "$file" "$nonce" "$is_sh_dir" &>/dev/null </dev/null &
+    timer_pid=$!
+    printf '%s %s\n' "$nonce" "$timer_pid" >"$file" 2>/dev/null
 }
 
+# 轻量合并短时间内连续的后台同步请求, 避免批量增删触发并发风暴.
 acl_sync_bg() {
+    local dirty_file pid_file active_pid
+    [[ $acl_state_dir && $acl_state_dir != /acl ]] || acl_init_paths
     [[ -f $acl_state ]] || return 0
     [[ $(jq -r '.enabled // false' "$acl_state" 2>/dev/null) == true ]] || return 0
-    # 直接以 standalone 方式运行, 避免后台子 shell 再次走主入口.
-    bash "$is_sh_dir/src/acl.sh" apply &>/dev/null &
+    dirty_file="$acl_state_dir/.sync_dirty"
+    pid_file="$acl_state_dir/.sync.pid"
+    : >"$dirty_file" 2>/dev/null
+    if [[ -f $pid_file ]]; then
+        active_pid=$(cat "$pid_file" 2>/dev/null)
+        [[ $active_pid =~ ^[0-9]+$ && -d /proc/$active_pid ]] && return 0
+    fi
+    bash -c '
+        trap "rm -f \"\$2\"" EXIT
+        printf "%s\n" "$$" >"$2"
+        while [[ -f $1 ]]; do
+            rm -f "$1"
+            bash "$3/src/acl.sh" apply &>/dev/null
+        done
+    ' _ "$dirty_file" "$pid_file" "$is_sh_dir" &>/dev/null </dev/null &
 }
 
 acl_usage() {
@@ -680,16 +1184,19 @@ acl_status_show() {
 }
 
 acl_enable() {
-    local assume_yes=$1 was_enabled=$acl_enabled
+    local assume_yes=$1 was_enabled was_ignore
     acl_require_root
     acl_state_load
     was_enabled=$acl_enabled
+    was_ignore=$acl_ignore_conflicts
     [[ ${#acl_allow[@]} -gt 0 ]] || err "白名单为空, 请先添加: $is_core acl add <ip | cidr>"
     acl_enabled=true
+    [[ $assume_yes ]] && acl_ignore_conflicts=true
     acl_state_save || err "保存白名单状态失败."
     # acl_apply 内部会做冲突检查, 规则写入成功后才注册开机服务, 避免留下开着规则的空服务.
     if ! acl_apply "$assume_yes"; then
         acl_enabled=$was_enabled
+        acl_ignore_conflicts=$was_ignore
         acl_state_save
         err "规则应用失败, 白名单未启用."
     fi
@@ -720,8 +1227,15 @@ acl_sync() {
     acl_require_root
     acl_state_load
     [[ $acl_enabled == true ]] || err "白名单尚未启用, 请先执行: $is_core acl on"
+    if [[ $assume_yes && $acl_ignore_conflicts != true ]]; then
+        acl_ignore_conflicts=true
+        acl_state_save || err "保存白名单状态失败."
+    fi
     acl_apply "$assume_yes" || return 1
-    acl_service_action restart quiet
+    # 规则已原子生效, 避免重复 restart (OpenRC restart 会先 flush 造成绕过窗口).
+    if [[ $is_systemd || $is_openrc ]] && ! acl_service_is_active; then
+        acl_service_action start quiet
+    fi
     acl_rollback_arm
     msg "确认无误后执行: $(_green "$is_core acl confirm") 取消自动回滚."
 }
@@ -803,20 +1317,29 @@ if [[ ! $is_core ]]; then
         echo -e "$@"
     }
     acl_self_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-    is_core_dir=/etc/sing-box
+    is_core_dir=${is_core_dir:-/etc/sing-box}
     is_core=sing-box
     is_core_name=sing-box
-    is_conf_dir=$is_core_dir/conf
-    is_sh_dir=$is_core_dir/sh
+    is_conf_dir=${is_conf_dir:-$is_core_dir/conf}
+    is_sh_dir=${is_sh_dir:-$is_core_dir/sh}
+    is_caddy_bin=${is_caddy_bin:-/usr/local/bin/caddy}
+    is_caddy_dir=${is_caddy_dir:-/etc/caddy}
+    is_caddyfile=${is_caddyfile:-$is_caddy_dir/Caddyfile}
+    is_caddy_conf=${is_caddy_conf:-$is_caddy_dir/233boy}
     is_systemd=$(type -P systemctl)
     is_openrc=$(type -P rc-service)
     [[ $acl_self_dir != "$is_sh_dir/src" ]] && is_sh_dir=${acl_self_dir%/src}
+    acl_init_paths
+    acl_init_caddy
     case ${1,,} in
     apply)
         acl_apply
         ;;
     flush | remove)
         acl_remove
+        ;;
+    rollback)
+        acl_disable &>/dev/null || acl_remove
         ;;
     *)
         err "用法: $0 [apply | flush]"
