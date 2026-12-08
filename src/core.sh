@@ -174,43 +174,49 @@ show_list() {
 is_test() {
     case $1 in
     number)
-        echo $2 | grep -E '^[1-9][0-9]?+$'
+        [[ $2 =~ ^[1-9][0-9]*$ ]] && printf '%s\n' "$2"
         ;;
     port)
-        if [[ $(is_test number $2) ]]; then
-            [[ $2 -le 65535 ]] && echo ok
+        if [[ $2 =~ ^[1-9][0-9]*$ ]] && ((${#2} <= 5 && 10#$2 <= 65535)); then
+            echo ok
         fi
         ;;
     port_used)
-        [[ $(is_port_used $2) && ! $is_cant_test_port ]] && echo ok
+        [[ $(is_port_used "$2") && ! $is_cant_test_port ]] && echo ok
         ;;
     domain)
-        echo $2 | grep -E -i '^\w(\w|\-|\.)?+\.\w+$'
+        [[ $2 =~ ^[[:alnum:]_][[:alnum:]_.-]*\.[[:alnum:]_]+$ ]] && printf '%s\n' "$2"
         ;;
     path)
-        echo $2 | grep -E -i '^\/\w(\w|\-|\/)?+\w$'
+        [[ $2 =~ ^/[[:alnum:]_][[:alnum:]_/-]*[[:alnum:]_]$ ]] && printf '%s\n' "$2"
         ;;
     uuid)
-        echo $2 | grep -E -i '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+        [[ ${2,,} =~ [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} ]] && printf '%s\n' "$2"
         ;;
     esac
 
 }
 
 is_port_used() {
-    if [[ $(type -P netstat) ]]; then
-        [[ ! $is_used_port ]] && is_used_port="$(netstat -tunlp | sed -n 's/.*:\([0-9]\+\).*/\1/p' | sort -nu)"
-        echo $is_used_port | sed 's/ /\n/g' | grep ^${1}$
-        return
+    local target=$1 normalized
+    if [[ ! $is_used_port ]]; then
+        if [[ $(type -P netstat) ]]; then
+            is_used_port=$(netstat -tunlp 2>/dev/null | sed -n 's/.*:\([0-9][0-9]*\).*/\1/p' | sort -nu)
+        elif [[ $(type -P ss) ]]; then
+            is_used_port=$(ss -tunlp 2>/dev/null | sed -n 's/.*:\([0-9][0-9]*\).*/\1/p' | sort -nu)
+        else
+            is_cant_test_port=1
+            msg "$is_warn 无法检测端口是否可用."
+            msg "请执行: $(_yellow "${cmd} update -y; ${cmd} install net-tools -y") 来修复此问题."
+            return
+        fi
+        # 无监听端口时写入空白哨兵, 避免循环重复调用 netstat/ss
+        [[ $is_used_port ]] || is_used_port=' '
     fi
-    if [[ $(type -P ss) ]]; then
-        [[ ! $is_used_port ]] && is_used_port="$(ss -tunlp | sed -n 's/.*:\([0-9]\+\).*/\1/p' | sort -nu)"
-        echo $is_used_port | sed 's/ /\n/g' | grep ^${1}$
-        return
+    normalized=" ${is_used_port//$'\n'/ } "
+    if [[ -n $target && $normalized == *" $target "* ]]; then
+        printf '%s\n' "$target"
     fi
-    is_cant_test_port=1
-    msg "$is_warn 无法检测端口是否可用."
-    msg "请执行: $(_yellow "${cmd} update -y; ${cmd} install net-tools -y") 来修复此问题."
 }
 
 # ask input a string or pick a option for list.
@@ -317,26 +323,41 @@ write_config() {
     local target=$1 content=$2 previous=$3
     (
         local stage candidate file backup_dir
+        local other_files=()
         stage=$(mktemp -d "$is_core_dir/.config.XXXXXX") || exit 1
         trap 'rm -rf -- "$stage"' EXIT
         mkdir "$stage/conf" || exit 1
-        for file in "$is_conf_dir"/*.json; do
-            [[ -f $file && $file != "$target" && $file != "$previous" ]] || continue
-            cp -p -- "$file" "$stage/conf/" || exit 1
-        done
-        if [[ -f $is_config_json ]]; then
-            cp -p -- "$is_config_json" "$stage/config.json" || exit 1
-        else
-            printf '{}\n' >"$stage/config.json" || exit 1
-        fi
-        if [[ $target == "$is_config_json" ]]; then
-            candidate=$stage/config.json
-        else
+        # 批量单文件修复模式仅校验候选文件本身, 跳过复制其他配置避免 O(N^2) 开销
+        if [[ $is_batch_config_check == 1 && $target != "$is_config_json" ]]; then
             candidate=$stage/conf/${target##*/}
+        else
+            for file in "$is_conf_dir"/*.json; do
+                [[ -f $file && $file != "$target" && $file != "$previous" ]] || continue
+                other_files+=("$file")
+            done
+            if ((${#other_files[@]} > 0)); then
+                # 绝对路径优先批量建软链替代逐文件 cp fork, 不支持时回退单次批量 cp
+                if [[ $is_conf_dir == /* ]]; then
+                    ln -s -- "${other_files[@]}" "$stage/conf/" 2>/dev/null ||
+                        cp -p -- "${other_files[@]}" "$stage/conf/" || exit 1
+                else
+                    cp -p -- "${other_files[@]}" "$stage/conf/" || exit 1
+                fi
+            fi
+            if [[ -f $is_config_json ]]; then
+                cp -p -- "$is_config_json" "$stage/config.json" || exit 1
+            else
+                printf '{}\n' >"$stage/config.json" || exit 1
+            fi
+            if [[ $target == "$is_config_json" ]]; then
+                candidate=$stage/config.json
+            else
+                candidate=$stage/conf/${target##*/}
+            fi
         fi
         printf '%s\n' "$content" >"$candidate" || exit 1
         local check_args=(check -c "$stage/config.json" -C "$stage/conf")
-        if [[ $is_batch_config_check && $target != "$is_config_json" ]]; then
+        if [[ $is_batch_config_check == 1 && $target != "$is_config_json" ]]; then
             # fix-all must be able to repair several incompatible files in one pass.
             check_args=(check -c "$candidate")
         fi
@@ -405,7 +426,7 @@ create() {
         }
         # restart core
         manage restart &
-        acl_sync
+        acl_sync_hook
         ;;
     client)
         is_tls=tls
@@ -419,12 +440,12 @@ create() {
         ;;
     caddy)
         load caddy.sh
-        [[ $is_install_caddy ]] && caddy_config new
+        [[ $is_install_caddy ]] && { caddy_config new || return 1; }
         [[ ! $(grep "$is_caddy_conf" $is_caddyfile) ]] && {
             msg "import $is_caddy_conf/*.conf" >>$is_caddyfile
         }
         [[ ! -d $is_caddy_conf ]] && mkdir -p $is_caddy_conf
-        caddy_config $2
+        caddy_config $2 || return 1
         manage restart caddy &
         ;;
     config.json)
@@ -550,8 +571,9 @@ change() {
             net=$is_old_net
             is_https_port=$is_new_port
             load caddy.sh
-            caddy_config $net
+            caddy_config $net || return 1
             manage restart caddy &
+            acl_sync_hook
             info
         else
             add $net $is_new_port
@@ -644,22 +666,47 @@ change() {
             if [[ $is_new_private_key == $is_new_public_key ]]; then
                 err "Private key 和 Public key 不能一样."
             fi
-            is_tmp_json=$is_conf_dir/$is_config_file-$uuid
-            cp -f $is_conf_dir/$is_config_file $is_tmp_json
-            sed -i s#$is_private_key #$is_new_private_key# $is_tmp_json
-            $is_core_bin check -c $is_tmp_json &>/dev/null
-            if [[ $? != 0 ]]; then
+            # 使用 jq --arg 写入临时文件并由 sing-box check 校验, 同时校验公钥 base64url 格式
+            is_key_err=
+            is_key_err_msg=
+            local is_key_rc=0
+            (
+                local tmp_json rc=0
+                tmp_json=$(mktemp "${TMPDIR:-/tmp}/sing-box-key.XXXXXX") || exit 4
+                trap 'rm -f -- "$tmp_json"' EXIT
+                trap 'exit 130' INT
+                trap 'exit 143' TERM
+                if ! jq --arg key "$is_new_private_key" '.inbounds[0].tls.reality.private_key = $key' \
+                    "$is_conf_dir/$is_config_file" >"$tmp_json" 2>/dev/null ||
+                    ! "$is_core_bin" check -c "$tmp_json" &>/dev/null; then
+                    rc=$((rc | 1))
+                fi
+                if [[ ! $is_new_public_key =~ ^[A-Za-z0-9_-]{43}=?$ ]] ||
+                    ! jq --arg key "$is_new_public_key" '.inbounds[0].tls.reality.private_key = $key' \
+                        "$is_conf_dir/$is_config_file" >"$tmp_json" 2>/dev/null ||
+                    ! "$is_core_bin" check -c "$tmp_json" &>/dev/null; then
+                    rc=$((rc | 2))
+                fi
+                exit "$rc"
+            ) || is_key_rc=$?
+            if ((is_key_rc == 4)); then
+                err "无法创建密钥校验临时文件."
+                return 1
+            elif ((is_key_rc == 130 || is_key_rc == 143)); then
+                return "$is_key_rc"
+            fi
+            if ((is_key_rc & 1)); then
                 is_key_err=1
                 is_key_err_msg="Private key 无法通过测试."
             fi
-            sed -i s#$is_new_private_key #$is_new_public_key# $is_tmp_json
-            $is_core_bin check -c $is_tmp_json &>/dev/null
-            if [[ $? != 0 ]]; then
+            if ((is_key_rc & 2)); then
                 is_key_err=1
                 is_key_err_msg+="Public key 无法通过测试."
             fi
-            rm $is_tmp_json
-            [[ $is_key_err ]] && err $is_key_err_msg
+            [[ $is_key_err ]] && {
+                err "$is_key_err_msg"
+                return 1
+            }
             is_private_key=$is_new_private_key
             is_public_key=$is_new_public_key
             is_test_json=
@@ -691,7 +738,7 @@ change() {
             err "你干嘛～哎呦～"
         } || {
             load caddy.sh
-            caddy_config proxy
+            caddy_config proxy || return 1
             manage restart caddy &
         }
         msg "\n已更新伪装网站为: $(_green $proxy_site) \n"
@@ -739,8 +786,8 @@ del() {
     fi
     unset is_dont_get_ip
     [[ $is_dont_auto_exit ]] && unset is_config_file
-    # 端口集合发生变化, 同步防火墙白名单
-    [[ ! $is_conf_dir_empty ]] && acl_sync
+    # 端口集合发生变化 (含删除最后一个配置), 同步防火墙白名单
+    acl_sync_hook
 }
 
 # uninstall
@@ -758,9 +805,9 @@ uninstall() {
         audit_uninstall -y parent
     }
     # 先移除防火墙白名单规则和开机单元, 再删除配置目录
-    [[ -d $acl_state_dir ]] && {
+    [[ -d $is_core_dir/acl ]] && {
         load_acl
-        acl_uninstall parent
+        ( acl_uninstall parent ) || warn "清理白名单规则失败, 请手动检查."
     }
     rm -rf $is_core_dir $is_log_dir $is_sh_bin ${is_sh_bin/$is_core/sb}
     if [[ $is_systemd ]]; then
@@ -827,17 +874,17 @@ manage() {
         ;;
     esac
     if [[ $is_systemd ]]; then
-        systemctl $is_do $is_do_name 2>/dev/null
+        systemctl $is_do $is_do_name 2>/dev/null 9>&-
     elif [[ $is_openrc ]]; then
         case $is_do in
         enable)
-            rc-update add $is_do_name default 2>/dev/null
+            rc-update add $is_do_name default 2>/dev/null 9>&-
             ;;
         disable)
-            rc-update del $is_do_name default 2>/dev/null
+            rc-update del $is_do_name default 2>/dev/null 9>&-
             ;;
         *)
-            rc-service $is_do_name $is_do 2>/dev/null
+            rc-service $is_do_name $is_do 2>/dev/null 9>&-
             ;;
         esac
     fi
@@ -1385,6 +1432,10 @@ get() {
     reinstall)
         is_install_sh=$(cat $is_sh_dir/install.sh)
         uninstall
+        if [[ $is_cli_locked ]]; then
+            exec 9>&-
+            is_cli_locked=
+        fi
         bash <<<$is_install_sh
         ;;
     test-run)
@@ -1441,7 +1492,7 @@ info() {
             is_info_show=(0 1 2 3 4 6 7 8)
             [[ $is_protocol == 'vmess' ]] && {
                 is_vmess_url=$(jq -c '{v:2,ps:'\"233boy-$net-$host\"',add:'\"$is_addr\"',port:'\"$is_https_port\"',id:'\"$uuid\"',aid:"0",net:'\"$net\"',host:'\"$host\"',path:'\"$path\"',tls:'\"tls\"'}' <<<{})
-                is_url=vmess://$(echo -n $is_vmess_url | base64 -w 0)
+                is_url=vmess://$(printf '%s' "$is_vmess_url" | base64 | tr -d '\r\n')
             } || {
                 [[ $is_protocol == "trojan" ]] && {
                     uuid=$password
@@ -1472,13 +1523,13 @@ info() {
                 is_quic_add=",tls:\"tls\",alpn:\"h3\"" # cant add allowInsecure
             }
             is_vmess_url=$(jq -c "{v:2,ps:\"233boy-${net}-$is_addr\",add:\"$is_addr\",port:\"$port\",id:\"$uuid\",aid:\"0\",net:\"$net\",type:\"$is_type\"$is_quic_add}" <<<{})
-            is_url=vmess://$(echo -n $is_vmess_url | base64 -w 0)
+            is_url=vmess://$(printf '%s' "$is_vmess_url" | base64 | tr -d '\r\n')
         fi
         ;;
     ss)
         is_can_change=(0 1 4 6)
         is_info_show=(0 1 2 10 11)
-        is_url="ss://$(echo -n ${ss_method}:${ss_password} | base64 -w 0)@${is_addr}:${port}#233boy-$net-${is_addr}"
+        is_url="ss://$(printf '%s' "${ss_method}:${ss_password}" | base64 | tr -d '\r\n')@${is_addr}:${port}#233boy-$net-${is_addr}"
         is_info_str=($is_protocol $is_addr $port $ss_password $ss_method)
         ;;
     trojan)
@@ -1539,7 +1590,7 @@ info() {
         is_can_change=(0 1 12 4)
         is_info_show=(0 1 2 19 10)
         is_info_str=($is_protocol $is_addr $port $is_socks_user $is_socks_pass)
-        is_url="socks://$(echo -n ${is_socks_user}:${is_socks_pass} | base64 -w 0)@${is_addr}:${port}#233boy-$net-${is_addr}"
+        is_url="socks://$(printf '%s' "${is_socks_user}:${is_socks_pass}" | base64 | tr -d '\r\n')@${is_addr}:${port}#233boy-$net-${is_addr}"
         ;;
     esac
     [[ $is_dont_show_info || $is_gen || $is_dont_auto_exit ]] && return # dont show info
@@ -1677,13 +1728,36 @@ acl() {
     _acl_main "$@"
 }
 
+# 为写操作入口加轻量排他锁, 避免并发修改配置 (无 flock 或无写权限时静默跳过)
+_cli_lock() {
+    [[ $is_cli_locked ]] && return 0
+    command -v flock &>/dev/null || return 0
+    local lock_file
+    if [[ -d /run/lock && -w /run/lock ]]; then
+        lock_file=/run/lock/${is_core:-sing-box}-cli.lock
+    elif [[ -d $is_core_dir && -w $is_core_dir ]]; then
+        lock_file=$is_core_dir/.cli.lock
+    else
+        return 0
+    fi
+    exec 9>"$lock_file" 2>/dev/null || return 0
+    if ! flock -w 30 9; then
+        exec 9>&-
+        err "等待其他 ${is_core_name:-sing-box} 管理操作超时, 请稍后重试."
+        return 1
+    fi
+    is_cli_locked=1
+}
+
 # 白名单生效后新增/删除配置会改变保护端口, 需要同步防火墙
-acl_sync() {
-    [[ $is_acl_loaded ]] || return 0
-    # 批量删除/修复时只同步一次
-    [[ $is_acl_sync_pending ]] && return 0
-    is_acl_sync_pending=1
-    acl_sync_bg
+acl_sync_hook() {
+    [[ -f $is_core_dir/acl/config.json ]] || return 0
+    if [[ $is_acl_sync_defer ]]; then
+        is_acl_sync_needed=1
+        return 0
+    fi
+    [[ $is_acl_loaded ]] || load_acl
+    acl_sync_bg 9>&-
 }
 
 # main menu; if no prefer args.
@@ -1768,6 +1842,9 @@ main() {
     a | add | gen | no-auto-tls)
         [[ $1 == 'gen' ]] && is_gen=1
         [[ $1 == 'no-auto-tls' ]] && is_no_auto_tls=1
+        if [[ ! $is_gen ]] && declare -F _cli_lock >/dev/null; then
+            _cli_lock || return 1
+        fi
         add ${@:2}
         ;;
     bin | pbk | check | completion | format | generate | geoip | geosite | merge | rule-set | run | tools)
@@ -1784,15 +1861,18 @@ main() {
         _try_enable_bbr
         ;;
     c | config | change)
+        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
         change ${@:2}
         ;;
     # client | genc)
     #     create client $2
     #     ;;
     d | del | rm)
+        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
         del $2
         ;;
     dd | ddel | fix | fix-all)
+        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
         case $1 in
         fix)
             [[ $2 ]] && {
@@ -1805,6 +1885,8 @@ main() {
         fix-all)
             is_dont_auto_exit=1
             is_batch_config_check=1
+            is_acl_sync_defer=1
+            is_acl_sync_needed=
             msg
             for v in $(ls $is_conf_dir | grep .json$ | sed '/dynamic-port-.*-link/d'); do
                 msg "fix: $v"
@@ -1812,23 +1894,37 @@ main() {
             done
             unset is_batch_config_check
             if ! "$is_core_bin" check -c "$is_config_json" -C "$is_conf_dir" &>/dev/null; then
+                is_acl_sync_defer=
+                is_acl_sync_needed=
                 is_dont_auto_exit=
                 err "批量修复后的完整配置校验失败, 未重启服务; 原配置备份位于 $is_core_dir/backups."
                 return 1
             fi
             _green "\nfix 完成.\n"
-            manage restart &
-            acl_sync
+            is_acl_sync_defer=
+            if [[ $is_acl_sync_needed ]]; then
+                is_acl_sync_needed=
+                acl_sync_hook
+            fi
             ;;
         *)
             is_dont_auto_exit=1
-            [[ ! $2 ]] && {
+            if [[ ! $2 ]]; then
+                is_dont_auto_exit=
                 err "无法找到需要删除的参数"
-            } || {
+                return 1
+            else
+                is_acl_sync_defer=1
+                is_acl_sync_needed=
                 for v in ${@:2}; do
                     del $v
                 done
-            }
+                is_acl_sync_defer=
+                if [[ $is_acl_sync_needed ]]; then
+                    is_acl_sync_needed=
+                    acl_sync_hook
+                fi
+            fi
             ;;
         esac
         is_dont_auto_exit=
@@ -1836,6 +1932,7 @@ main() {
         [[ $is_del_host ]] && manage restart caddy &
         ;;
     dns)
+        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
         load dns.sh
         dns_set ${@:2}
         ;;
@@ -1845,12 +1942,14 @@ main() {
         warn "如果需要复制; 请把 *uuid, *password, *host, *key 的值改写, 以避免泄露."
         ;;
     fix-config.json)
+        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
         create config.json
         ;;
     fix-caddyfile)
         if [[ $is_caddy ]]; then
+            declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
             load caddy.sh
-            caddy_config new
+            caddy_config new || return 1
             manage restart caddy &
             _green "\nfix 完成.\n"
         else
@@ -1865,9 +1964,11 @@ main() {
         msg $ip
         ;;
     in | import)
+        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
         load import.sh
         ;;
     log)
+        [[ $2 ]] && declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
         load log.sh
         log_set $2
         ;;
@@ -1882,9 +1983,11 @@ main() {
         url_qr $@
         ;;
     un | uninstall)
+        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
         uninstall
         ;;
     u | up | update | U | update.sh)
+        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
         is_update_name=$2
         is_update_ver=$3
         [[ ! $is_update_name ]] && is_update_name=core
@@ -1910,6 +2013,7 @@ main() {
         get test-run
         ;;
     reinstall)
+        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
         get $1
         ;;
     get-port)
@@ -1932,6 +2036,7 @@ main() {
         change test $1
         if [[ $is_change_id ]]; then
             unset is_try_change
+            declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
             [[ $2 ]] && {
                 change $2 $1 ${@:3}
             } || {
