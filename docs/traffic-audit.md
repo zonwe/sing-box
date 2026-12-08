@@ -486,7 +486,7 @@ sing-box audit config-report json all /root/sing-box-audit-config-usage.json
 配置汇总包含配置文件、首次和最后流量时间、独立来源 IP 数、可识别用户数、连接数以及
 上传、下载和总字节数。Web 页面“配置文件流量”面板中的 CSV/JSON 按钮导出相同数据。
 
-导出采用临时文件流式传输，避免历史记录较多时把完整导出一次性加载进服务内存。
+导出采用分批流式传输（HTTP/1.1 使用 `Transfer-Encoding: chunked`，请求带 `Accept-Encoding: gzip` 时启用流式 gzip 压缩），不再把完整导出写入 `/tmp` 临时文件，避免历史记录较多时占满内存或临时目录，且批次之间会释放 SQLite 读事务以免阻塞 WAL checkpoint。
 
 ### 7.4 手动清理历史数据
 
@@ -610,6 +610,13 @@ curl -H "Authorization: Bearer $AUDIT_TOKEN" \
 
 `traffic-flow` 读取 5 分钟路径采样表，按所选时间窗口汇总其中记录的上传/下载增量，适合观察
 主要路径；需要严格按采样区间核算流量时，应使用配置汇总或 IP / 配置汇总接口。
+
+可缓存的只读查询接口（`/api/summary`、`/api/timeseries`、`/api/activity`、
+`/api/top-destinations`、`/api/traffic-flow`、`/api/options`、`/api/client-usage`、
+`/api/config-usage`、`/api/connections`）会返回弱 `ETag: W/"..."` 与
+`Cache-Control: no-cache, private`；客户端携带 `If-None-Match` 且内容未变化时返回
+`304 Not Modified`。导出接口（`/api/export`、`/api/usage-export`、`/api/config-usage-export`）
+采用分批流式 `Transfer-Encoding: chunked` 输出（HTTP/1.0 自动关闭连接），并支持 `Accept-Encoding: gzip`。
 
 ## 10. 日志与故障排查
 
@@ -769,9 +776,22 @@ sing-box audit set idle 10      # 空闲采集间隔, 0–60 秒, 0 表示不降
 sing-box audit set interval 3   # 有流量时的采集间隔, 1–60 秒
 ```
 
-配置里的 `cache_seconds`（默认 3，0 表示关闭）控制上面提到的响应复用窗口，需要手动编辑
-`/etc/sing-box/audit/config.json`。`sing-box audit status` 会显示当前生效的采集间隔、
-空闲间隔和页面刷新间隔。
+配置里的 `cache_seconds`（默认 `3`，`0` 表示关闭）控制响应缓存基准窗口（开启后按时间范围自动分层：
+`1h` 用 `cache_seconds`、`6h` 至少 `5` 秒、`24h` 至少 `10` 秒、`7d` 至少 `30` 秒、`30d`/`all` 至少 `60` 秒、
+已结束的历史自定义区间至少 `300` 秒，并做并发 single-flight 合并与预压缩缓存），可按需在
+`/etc/sing-box/audit/config.json` 中手动调整。此外支持以下可选高级配置项（缺省时使用安全默认值）：
+
+| 配置项 | 允许范围 / 取值 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `flush_interval` | `0`–`30`（秒） | `0` | 采集增量内存缓冲刷盘间隔，`0` 表示每次轮询立即落盘；`>0` 时按间隔或缓冲满 `2000` 条刷盘，退出/清理前自动刷盘 |
+| `sqlite_mmap_mb` | `0`–`1024`（MiB） | `256` | SQLite 内存映射上限，`0` 表示禁用 `mmap`（低内存 VPS 建议 `64`） |
+| `sqlite_cache_mb` | `2`–`256`（MiB） | `16` | 写连接显式页缓存上限 |
+| `sqlite_reader_cache_mb` | `1`–`128`（MiB） | `8` | 池化只读连接单连接页缓存上限 |
+| `sqlite_read_slots` | `1`–`32` | `6` | 并发只读连接池容量，超限时返回 `503` 与 `Retry-After` |
+| `sqlite_temp_store` | `"memory"` / `"file"` | `"memory"` | SQLite 临时排序/分组 B-tree 存放位置（低内存 VPS 建议 `"file"`） |
+| `trusted_proxies` | 字符串数组（IP/CIDR） | `[]` | 受信任反向代理来源列表；仅当直连来源命中该列表时，鉴权限流才从 `X-Forwarded-For` 取右起首个非可信 IP |
+
+`sing-box audit status` 会显示当前生效的采集间隔、空闲间隔和页面刷新间隔。
 
 如果仍然偏高，按下面的顺序继续排查：
 

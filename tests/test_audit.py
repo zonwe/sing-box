@@ -1148,5 +1148,699 @@ class HttpIntegrationTests(unittest.TestCase):
             self.assertGreaterEqual(decoded["total"], 12)
 
 
+class Phase1And2RegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.temp.name, "audit.db")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_schema_drops_dead_indexes_and_uses_partial_active_index(self):
+        store = audit.AuditStore(self.db_path, 90)
+        try:
+            self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], audit.SCHEMA_USER_VERSION)
+            indexes = {row[0] for row in store.db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+            for dead in audit.LEGACY_DROPPED_INDEXES:
+                self.assertNotIn(dead, indexes)
+            self.assertIn("idx_connections_active_last_seen", indexes)
+
+            # 验证活跃计数与活跃分页确实命中部分索引。
+            plan_count = " ".join(
+                row[3]
+                for row in store.db.execute(
+                    "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM connections "
+                    "WHERE start_time <= 2000 AND last_seen >= 1000 AND status = 'active'"
+                ).fetchall()
+            )
+            self.assertIn("idx_connections_active_last_seen", plan_count)
+
+            plan_export = " ".join(
+                row[3]
+                for row in store.db.execute(
+                    "EXPLAIN QUERY PLAN SELECT rowid, id FROM connections "
+                    "INDEXED BY idx_connections_last_seen WHERE start_time <= 2000 AND last_seen >= 1000 "
+                    "ORDER BY last_seen DESC, rowid DESC LIMIT 2000"
+                ).fetchall()
+            )
+            self.assertNotIn("TEMP B-TREE FOR ORDER BY", plan_export)
+
+            # 验证旧索引重新注入后重启会自动清理。
+            with store.lock, store.db:
+                store.db.execute("CREATE INDEX idx_connections_status ON connections(status)")
+                store.db.execute("CREATE INDEX idx_connections_host ON connections(host)")
+        finally:
+            store.close()
+
+        reopened = audit.AuditStore(self.db_path, 90)
+        try:
+            indexes_after = {
+                row[0] for row in reopened.db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+            }
+            self.assertNotIn("idx_connections_status", indexes_after)
+            self.assertNotIn("idx_connections_host", indexes_after)
+            self.assertIn("idx_connections_active_last_seen", indexes_after)
+        finally:
+            reopened.close()
+
+    def test_active_page_caps_limit_to_active_count(self):
+        store = audit.AuditStore(self.db_path, 90)
+        try:
+            for idx in range(5):
+                with mock.patch.object(audit.time, "time", return_value=5000 + idx * 2):
+                    store.capture({"uploadTotal": 0, "downloadTotal": 0, "connections": [connection(f"c-{idx}", 0, 0)]})
+            with mock.patch.object(audit.time, "time", return_value=5020):
+                store.capture({
+                    "uploadTotal": 0,
+                    "downloadTotal": 0,
+                    "connections": [connection("a-1", 0, 0), connection("a-2", 0, 0)],
+                })
+            rdb = store._reader()
+            statements = []
+            rdb.set_trace_callback(statements.append)
+            try:
+                with mock.patch.object(audit.time, "time", return_value=5025):
+                    page = store.connections({"range": ["1h"], "page": ["1"], "limit": ["50"]})
+            finally:
+                rdb.set_trace_callback(None)
+                store.release_reader()
+            self.assertEqual(len(page["items"]), 7)
+            self.assertTrue(any("status = 'active' ORDER BY last_seen DESC LIMIT 2 OFFSET 0" in s for s in statements))
+            self.assertFalse(any("status = 'active' ORDER BY last_seen DESC LIMIT 50 OFFSET 0" in s for s in statements))
+        finally:
+            store.close()
+
+    def test_pragmas_explicit_cache_size_and_incremental_vacuum(self):
+        store = audit.AuditStore(
+            self.db_path,
+            90,
+            sqlite_mmap_mb=64,
+            sqlite_cache_mb=12,
+            sqlite_reader_cache_mb=4,
+            sqlite_read_slots=3,
+            sqlite_temp_store="file",
+        )
+        try:
+            cache = store.db.execute("PRAGMA cache_size").fetchone()[0]
+            self.assertLessEqual(cache, -12 * 1024)
+            self.assertEqual(store.db.execute("PRAGMA wal_autocheckpoint").fetchone()[0], audit.SQLITE_WAL_AUTOCHECKPOINT)
+            self.assertEqual(store.db.execute("PRAGMA journal_size_limit").fetchone()[0], audit.SQLITE_JOURNAL_SIZE_LIMIT)
+            self.assertEqual(store.db.execute("PRAGMA temp_store").fetchone()[0], 1)  # FILE
+            self.assertEqual(store.db.execute("PRAGMA auto_vacuum").fetchone()[0], 2)  # INCREMENTAL
+            rdb = store._reader()
+            try:
+                rcache = rdb.execute("PRAGMA cache_size").fetchone()[0]
+                self.assertEqual(rcache, -4 * 1024)
+            finally:
+                store.release_reader()
+        finally:
+            store.close()
+
+    def test_reader_pool_reuses_connection_and_clears_trace(self):
+        store = audit.AuditStore(self.db_path, 90, sqlite_read_slots=2)
+        try:
+            r1 = store._reader()
+            r1.set_trace_callback(lambda _s: None)
+            store.release_reader()
+            r2 = store._reader()
+            self.assertIs(r1, r2)
+            store.release_reader()
+        finally:
+            store.close()
+        self.assertEqual(len(store._all_readers), 0)
+
+    def test_read_only_mode_and_check_do_not_create_db_or_wal(self):
+        missing_db = os.path.join(self.temp.name, "not-created.db")
+        cfg = audit.normalize_settings({
+            "listen": "127.0.0.1",
+            "port": 9091,
+            "database": missing_db,
+            "collector_url": "http://127.0.0.1:9090",
+            "web_token": "x" * 24,
+            "web_root": str(ROOT / "src" / "audit" / "web"),
+        })
+        audit.check_database_config(cfg)
+        self.assertFalse(os.path.exists(missing_db))
+        self.assertFalse(os.path.exists(missing_db + "-wal"))
+
+        # 已存在库以 mode=ro 打开，不跑迁移也不写 -wal。
+        raw = sqlite3.connect(self.db_path)
+        raw.execute("CREATE TABLE legacy_only (k TEXT PRIMARY KEY)")
+        raw.commit()
+        raw.close()
+        cfg["database"] = self.db_path
+        audit.check_database_config(cfg)
+        self.assertFalse(os.path.exists(self.db_path + "-wal"))
+        raw2 = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(raw2.execute("PRAGMA user_version").fetchone()[0], 0)
+        finally:
+            raw2.close()
+
+    def test_duplicate_connection_id_in_single_snapshot_is_skipped(self):
+        store = audit.AuditStore(self.db_path, 90)
+        try:
+            with mock.patch.object(audit.time, "time", return_value=1000):
+                res = store.capture({
+                    "uploadTotal": 100,
+                    "downloadTotal": 200,
+                    "connections": [
+                        connection("dup-1", 10, 20),
+                        connection("dup-1", 10, 20),
+                        "bad-element",
+                        {"id": "bad-meta", "metadata": "not-a-dict"},
+                    ],
+                })
+            self.assertEqual(res["connections"], 1)
+            self.assertEqual(store.db.execute("SELECT COUNT(*) FROM connections").fetchone()[0], 1)
+        finally:
+            store.close()
+
+    def test_buffered_flush_coalesces_short_lived_connections_and_defers_idle_last_seen(self):
+        store = audit.AuditStore(self.db_path, 90, flush_interval=30)
+        try:
+            with mock.patch.object(audit.time, "time", return_value=1000):
+                store.capture({
+                    "uploadTotal": 0,
+                    "downloadTotal": 0,
+                    "connections": [connection("short-1", 0, 0), connection("idle-1", 0, 0)],
+                })
+            # 尚未到刷盘周期，数据库里还没有落盘行。
+            self.assertEqual(store.db.execute("SELECT COUNT(*) FROM connections").fetchone()[0], 0)
+            with mock.patch.object(audit.time, "time", return_value=1002):
+                store.capture({
+                    "uploadTotal": 50,
+                    "downloadTotal": 80,
+                    "connections": [connection("short-1", 50, 80), connection("idle-1", 0, 0)],
+                })
+            with mock.patch.object(audit.time, "time", return_value=1003):
+                store.capture({
+                    "uploadTotal": 50,
+                    "downloadTotal": 80,
+                    "connections": [connection("idle-1", 0, 0)],
+                })
+            store.flush()
+            short_row = store.db.execute("SELECT status, upload, download, end_time FROM connections WHERE id = 'short-1'").fetchone()
+            self.assertEqual((short_row["status"], short_row["upload"], short_row["download"], short_row["end_time"]), ("closed", 50, 80, 1003))
+            idle_row = store.db.execute("SELECT status, last_seen FROM connections WHERE id = 'idle-1'").fetchone()
+            self.assertEqual((idle_row["status"], idle_row["last_seen"]), ("active", 1003))
+        finally:
+            store.close()
+
+        # 验证 immediate 模式下 0 增量活跃连接在 30s 内跳过 last_seen 写入，超 30s 或 flush() 时写入。
+        store2 = audit.AuditStore(os.path.join(self.temp.name, "idle.db"), 90, flush_interval=0)
+        try:
+            with mock.patch.object(audit.time, "time", return_value=2000):
+                store2.capture({"uploadTotal": 10, "downloadTotal": 20, "connections": [connection("keep-1", 10, 20)]})
+            ver_before = store2.data_version
+            statements = []
+            store2.db.set_trace_callback(statements.append)
+            try:
+                with mock.patch.object(audit.time, "time", return_value=2010):
+                    store2.capture({"uploadTotal": 10, "downloadTotal": 20, "connections": [connection("keep-1", 10, 20)]})
+            finally:
+                store2.db.set_trace_callback(None)
+            self.assertFalse(any("UPDATE connections SET last_seen" in s for s in statements))
+            self.assertEqual(store2.data_version, ver_before)
+            with mock.patch.object(audit.time, "time", return_value=2035):
+                store2.capture({"uploadTotal": 10, "downloadTotal": 20, "connections": [connection("keep-1", 10, 20)]})
+            seen = store2.db.execute("SELECT last_seen FROM connections WHERE id = 'keep-1'").fetchone()[0]
+            self.assertEqual(seen, 2035)
+        finally:
+            store2.close()
+
+    def test_traffic_15m_and_option_samples_rollups_and_fallbacks(self):
+        for supports_upsert in (True, False):
+            with self.subTest(supports_upsert=supports_upsert):
+                path = os.path.join(self.temp.name, f"rollup-{supports_upsert}.db")
+                store = audit.AuditStore(path, 90)
+                store.supports_upsert = supports_upsert
+                try:
+                    t0 = 1788134400  # 2026-08-31 00:00:00 UTC (900 & 86400 aligned)
+                    with mock.patch.object(audit.time, "time", return_value=t0):
+                        store.capture({"uploadTotal": 0, "downloadTotal": 0, "connections": [connection("r1", 0, 0)]})
+                    with mock.patch.object(audit.time, "time", return_value=t0 + 120):
+                        store.capture({"uploadTotal": 100, "downloadTotal": 200, "connections": [connection("r1", 100, 200)]})
+                    with mock.patch.object(audit.time, "time", return_value=t0 + 1000):
+                        store.capture({"uploadTotal": 160, "downloadTotal": 320, "connections": [connection("r1", 160, 320)]})
+
+                    rdb = store._reader()
+                    sqls = []
+                    rdb.set_trace_callback(sqls.append)
+                    try:
+                        ts_res = store.timeseries("24h", bucket=900, start=str(t0), end=str(t0 + 1799))
+                        act_15 = store.activity("24h", timezone_offset=-480, start=str(t0), end=str(t0 + 1799))
+                        opts = store.options("24h", start=str(t0), end=str(t0 + 1799))
+                    finally:
+                        rdb.set_trace_callback(None)
+                        store.release_reader()
+                    self.assertTrue(any("FROM traffic_15m" in s for s in sqls))
+                    self.assertTrue(any("FROM option_samples" in s for s in sqls))
+                    self.assertEqual(sum(p["upload"] for p in ts_res["points"]), 160)
+                    self.assertEqual(sum(p["download"] for p in ts_res["points"]), 320)
+                    self.assertEqual(sum(c["total"] for c in act_15["cells"]), 480)
+                    self.assertEqual(opts["protocols"], ["vless"])
+                    self.assertEqual(opts["users"], ["demo-user"])
+
+                    # 非 15 分钟倍数的时区偏移必须回退 traffic_samples。
+                    rdb2 = store._reader()
+                    sqls2 = []
+                    rdb2.set_trace_callback(sqls2.append)
+                    try:
+                        act_odd = store.activity("24h", timezone_offset=-35, start=str(t0), end=str(t0 + 1799))
+                    finally:
+                        rdb2.set_trace_callback(None)
+                        store.release_reader()
+                    self.assertFalse(any("FROM traffic_15m" in s for s in sqls2))
+                    self.assertEqual(sum(c["total"] for c in act_odd["cells"]), 480)
+                finally:
+                    store.close()
+
+    def test_scheduled_purge_budget_and_error_isolation(self):
+        store = audit.AuditStore(self.db_path, 5)
+        try:
+            now = 200_000_000
+            old_ts = now - 10 * 86400
+            with store.lock, store.db:
+                store.db.executemany(
+                    "INSERT INTO traffic_samples(ts, upload, download) VALUES (?, 1, 1)",
+                    [(old_ts - i,) for i in range(10)],
+                )
+            with mock.patch.object(audit.time, "time", return_value=now):
+                with mock.patch.object(audit._store_mod, "PURGE_BATCH_SIZE", 2):
+                    with mock.patch.object(audit._store_mod, "PURGE_SCHEDULED_MAX_BATCHES", 2):
+                        part = store._run_scheduled_purge(now)
+            self.assertFalse(part["completed"])
+            self.assertEqual(part["samples"], 4)
+            self.assertIsNone(store._state_get("last_cleanup"))
+
+            # 清理异常不得抛回采集循环。
+            log = io.StringIO()
+            with mock.patch.object(audit.sys, "stderr", log):
+                with mock.patch.object(store, "_purge_batched", side_effect=sqlite3.OperationalError("locked")):
+                    self.assertIsNone(store._run_scheduled_purge(now))
+            self.assertIn("定时清理过期数据失败", log.getvalue())
+        finally:
+            store.close()
+
+    def test_collector_survives_http_exception_unexpected_error_and_backpressure(self):
+        store = mock.Mock()
+        collector = audit.Collector(store, "http://127.0.0.1:1", "", 1, None, 5)
+        collector.stop_event = mock.Mock()
+        collector.stop_event.is_set.side_effect = [False, False, False, True]
+        log = io.StringIO()
+        with mock.patch.object(audit.sys, "stderr", log):
+            with mock.patch.object(
+                collector,
+                "_poll",
+                side_effect=[
+                    http.client.IncompleteRead(b"part"),
+                    KeyError("boom-1"),
+                    KeyError("boom-2"),
+                ],
+            ):
+                with mock.patch.object(audit.time, "monotonic", return_value=10.0):
+                    collector._run()
+        self.assertEqual(collector.status()["failures"], 3)
+        # 同类未预期异常在 60s 内只打印一次 traceback。
+        self.assertEqual(log.getvalue().count("采集线程发生未预期异常"), 1)
+
+        # 慢轮询背压（elapsed = 0.8s > 0.5 * 1s => wait = 1.6s）。
+        collector2 = audit.Collector(store, "http://127.0.0.1:1", "", 1, None, 5)
+        collector2.stop_event = mock.Mock()
+        collector2.stop_event.is_set.side_effect = [False, True]
+        with mock.patch.object(collector2, "_poll", return_value=None):
+            with mock.patch.object(audit.time, "monotonic", side_effect=[100.0, 100.8]):
+                collector2._run()
+        self.assertAlmostEqual(collector2.stop_event.wait.call_args_list[0].args[0], 1.6, places=2)
+
+        # NTP 时钟回拨（last_success 晚于当前墙钟）不得误报 connected。
+        collector2.thread = mock.Mock()
+        collector2.thread.is_alive.return_value = True
+        collector2.stop_event.is_set = mock.Mock(return_value=False)
+        collector2.last_error = ""
+        collector2.last_success = time.time() + 120
+        self.assertFalse(collector2.status()["connected"])
+
+        # stop() 自动触发 store.flush()。
+        collector2.stop()
+        store.flush.assert_called_once()
+
+    def test_collector_enforces_snapshot_size_limit_and_sanitizes_payload(self):
+        store = mock.Mock()
+        store.capture.return_value = {"connections": 1, "upload": 0, "download": 0}
+        collector = audit.Collector(store, "http://127.0.0.1:1", "", 1)
+        collector.opener = FakeOpener({
+            "uploadTotal": 0,
+            "downloadTotal": 0,
+            "connections": [connection("ok-1"), None, 123, {"id": "bad", "metadata": []}],
+        })
+        collector._poll()
+        captured_snapshot = store.capture.call_args[0][0]
+        self.assertEqual([c["id"] for c in captured_snapshot["connections"]], ["ok-1"])
+
+        collector.opener = FakeOpener({"uploadTotal": 0, "downloadTotal": 0, "connections": "invalid"})
+        with self.assertRaises(RuntimeError):
+            collector._poll()
+
+        collector.opener = FakeOpener({"uploadTotal": 0, "downloadTotal": 0, "connections": [connection("big")]})
+        with mock.patch.object(audit._collector_mod, "MAX_SNAPSHOT_BYTES", 16):
+            with self.assertRaises(ValueError):
+                collector._poll()
+
+    def test_auth_rate_limiter_cap_and_trusted_proxies(self):
+        limiter = audit.AuthRateLimiter(max_failures=2, window_seconds=60, lockout_seconds=60, max_clients=16)
+        limiter.record_failure("198.51.100.1")
+        limiter.record_failure("198.51.100.1")  # blocked
+        for idx in range(2, 30):
+            limiter.record_failure(f"198.51.100.{idx}")
+            self.assertLessEqual(len(limiter.clients), 16)
+        # 被封禁 IP 不应被新来的未封禁 IP 挤掉。
+        self.assertGreater(limiter.retry_after("198.51.100.1"), 0)
+
+        trusted = audit.parse_trusted_proxies(["127.0.0.1", "10.0.0.0/8"])
+        self.assertEqual(
+            audit.resolve_client_ip("127.0.0.1", "1.1.1.1, 203.0.113.9, 10.0.0.2", trusted),
+            "203.0.113.9",
+        )
+        # 非受信任直连 IP 伪造 X-Forwarded-For 必须被忽略。
+        self.assertEqual(
+            audit.resolve_client_ip("198.51.100.77", "203.0.113.9", trusted),
+            "198.51.100.77",
+        )
+
+    def test_response_cache_single_flight_and_set_alias(self):
+        cache = audit.ResponseCache(30)
+        cache.set("k1", b"hello")
+        self.assertEqual(cache.get("k1"), b"hello")
+
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def compute():
+            calls.append(1)
+            started.set()
+            release.wait(timeout=2)
+            return b'{"ok":true}'
+
+        results = []
+
+        def worker():
+            results.append(cache.get_or_compute(("summary", ()), compute, ttl=30)[0])
+
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        started.wait(timeout=2)
+        t2.start()
+        time.sleep(0.05)
+        release.set()
+        t1.join(timeout=2)
+        t2.join(timeout=2)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(results, [b'{"ok":true}', b'{"ok":true}'])
+
+    def test_http_security_etag_304_chunked_gzip_export_and_overload(self):
+        FakeClashHandler.snapshot = {"uploadTotal": 100, "downloadTotal": 200, "connections": [connection("exp-1", 10, 20)]}
+        clash = HTTPServer(("127.0.0.1", 0), FakeClashHandler)
+        clash_thread = threading.Thread(target=clash.serve_forever, daemon=True)
+        clash_thread.start()
+        cfg = {
+            "listen": "127.0.0.1",
+            "port": 0,
+            "database": self.db_path,
+            "collector_url": f"http://127.0.0.1:{clash.server_address[1]}",
+            "web_token": "test-web-token-123456",
+            "poll_interval": 1,
+            "cache_seconds": 3,
+            "web_root": str(ROOT / "src" / "audit" / "web"),
+        }
+        server = audit.build_server(cfg)
+        server.store.capture(FakeClashHandler.snapshot)
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        port = server.server_address[1]
+        try:
+            # 1) 非 ASCII 令牌在 /api/auth 与 Authorization 头下均返 401 而非 500。
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                body_cn = json.dumps({"token": "中文令牌"}).encode("utf-8")
+                conn.request("POST", "/api/auth", body=body_cn, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 401)
+                resp.read()
+
+                conn.request("GET", "/api/summary", headers={"Authorization": "Bearer \xe9"})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 401)
+                resp.read()
+            finally:
+                conn.close()
+
+            # 2) 非 dict JSON（null / []）返 400 而非 500。
+            for raw in (b"null", b"[]", b"123"):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("POST", "/api/auth", body=raw, headers={"Content-Type": "application/json"})
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 400)
+                    resp.read()
+                finally:
+                    conn.close()
+
+            # 3) 未知 POST 404 关闭连接，不残留 body 污染 keep-alive。
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                conn.request("POST", "/api/unknown", body=b'{"x":1}', headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 404)
+                self.assertTrue(resp.will_close)
+                resp.read()
+            finally:
+                conn.close()
+
+            # 4) Bearer 鉴权失败同样受限流保护（返回 429 + Retry-After）。
+            server.auth_limiter = audit.AuthRateLimiter(max_failures=2, window_seconds=60, lockout_seconds=60)
+            for _ in range(2):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("GET", "/api/summary", headers={"Authorization": "Bearer wrong"})
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 401)
+                    resp.read()
+                finally:
+                    conn.close()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                conn.request("GET", "/api/summary", headers={"Authorization": "Bearer wrong"})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 429)
+                self.assertTrue(int(resp.getheader("Retry-After")) >= 1)
+                resp.read()
+            finally:
+                conn.close()
+            server.auth_limiter = audit.AuthRateLimiter()
+
+            # 5) API 弱 ETag + If-None-Match -> 304 Not Modified。
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                auth_h = {"Authorization": "Bearer test-web-token-123456"}
+                conn.request("GET", "/api/options?range=24h", headers=auth_h)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                etag = resp.getheader("ETag")
+                self.assertTrue(etag and etag.startswith('W/"'))
+                self.assertIn("no-cache", resp.getheader("Cache-Control"))
+                resp.read()
+
+                conn.request("GET", "/api/options?range=24h", headers={**auth_h, "If-None-Match": etag})
+                resp304 = conn.getresponse()
+                self.assertEqual(resp304.status, 304)
+                self.assertEqual(resp304.read(), b"")
+
+                # 6) 流式 chunked + gzip 导出（无需 /tmp TemporaryFile）。
+                conn.request(
+                    "GET",
+                    "/api/export?format=csv&range=24h",
+                    headers={**auth_h, "Accept-Encoding": "gzip"},
+                )
+                exp_resp = conn.getresponse()
+                self.assertEqual(exp_resp.status, 200)
+                self.assertEqual(exp_resp.getheader("Transfer-Encoding"), "chunked")
+                self.assertEqual(exp_resp.getheader("Content-Encoding"), "gzip")
+                csv_body = gzip.decompress(exp_resp.read()).decode("utf-8-sig")
+                self.assertIn("exp-1", csv_body)
+            finally:
+                conn.close()
+
+            # 7) StoreBusy 返回 503 + Retry-After: 3。
+            with mock.patch.object(server.store, "options", side_effect=audit.StoreBusy("busy")):
+                server.response_cache = audit.ResponseCache(0)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("GET", "/api/options?range=1h", headers={"Authorization": "Bearer test-web-token-123456"})
+                    busy_resp = conn.getresponse()
+                    self.assertEqual(busy_resp.status, 503)
+                    self.assertEqual(busy_resp.getheader("Retry-After"), "3")
+                    busy_resp.read()
+                finally:
+                    conn.close()
+
+            # 8) 连接槽打满时快返 503 + Retry-After: 2 + Connection: close。
+            tiny_slots = threading.BoundedSemaphore(1)
+            tiny_slots.acquire()
+            orig_slots = server.connection_slots
+            server.connection_slots = tiny_slots
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("GET", "/api/health")
+                    ov_resp = conn.getresponse()
+                    self.assertEqual(ov_resp.status, 503)
+                    self.assertEqual(ov_resp.getheader("Retry-After"), "2")
+                    self.assertTrue(ov_resp.will_close)
+                    ov_resp.read()
+                finally:
+                    conn.close()
+            finally:
+                server.connection_slots = orig_slots
+                tiny_slots.release()
+        finally:
+            server.shutdown()
+            server.server_close()
+            server.store.close()
+            clash.shutdown()
+            clash.server_close()
+
+    def test_normalize_new_settings_and_bind_error_closes_store(self):
+        defaults = audit.normalize_settings({})
+        self.assertEqual(defaults["poll_interval"], 1)
+        self.assertEqual(defaults["flush_interval"], 0)
+        self.assertEqual(defaults["sqlite_mmap_mb"], 256)
+        self.assertEqual(defaults["sqlite_cache_mb"], 16)
+        self.assertEqual(defaults["sqlite_reader_cache_mb"], 8)
+        self.assertEqual(defaults["sqlite_read_slots"], 6)
+        self.assertEqual(defaults["sqlite_temp_store"], "memory")
+        self.assertEqual(defaults["trusted_proxies"], [])
+
+        clamped = audit.normalize_settings({
+            "flush_interval": 99,
+            "sqlite_mmap_mb": 4096,
+            "sqlite_cache_mb": 1,
+            "sqlite_reader_cache_mb": 999,
+            "sqlite_read_slots": 0,
+            "sqlite_temp_store": "FILE",
+            "trusted_proxies": [" 127.0.0.1 ", ""],
+        })
+        self.assertEqual(clamped["flush_interval"], 30)
+        self.assertEqual(clamped["sqlite_mmap_mb"], 1024)
+        self.assertEqual(clamped["sqlite_cache_mb"], 2)
+        self.assertEqual(clamped["sqlite_reader_cache_mb"], 128)
+        self.assertEqual(clamped["sqlite_read_slots"], 1)
+        self.assertEqual(clamped["sqlite_temp_store"], "file")
+        self.assertEqual(clamped["trusted_proxies"], ["127.0.0.1"])
+
+        closed_flag = []
+        orig_close = audit.AuditStore.close
+
+        def track_close(store_self):
+            closed_flag.append(True)
+            return orig_close(store_self)
+
+        cfg = {
+            "listen": "127.0.0.1",
+            "port": 0,
+            "database": self.db_path,
+            "collector_url": "http://127.0.0.1:9090",
+            "web_token": "test-web-token-123456",
+            "web_root": str(ROOT / "src" / "audit" / "web"),
+        }
+        with mock.patch.object(audit, "ThreadingHTTPServer", side_effect=OSError("addr in use")):
+            with mock.patch.object(audit.AuditStore, "close", track_close):
+                with self.assertRaises(OSError):
+                    audit.build_server(cfg)
+        self.assertEqual(closed_flag, [True])
+
+    def test_summary_cache_injects_live_collector_status_and_updates_etag(self):
+        cfg = {
+            "listen": "127.0.0.1",
+            "port": 0,
+            "database": self.db_path,
+            "collector_url": "http://127.0.0.1:1",
+            "web_token": "test-web-token-123456",
+            "poll_interval": 1,
+            "cache_seconds": 30,
+            "web_root": str(ROOT / "src" / "audit" / "web"),
+        }
+        server = audit.build_server(cfg)
+        server.collector.thread = mock.Mock()
+        server.collector.thread.is_alive.return_value = True
+        server.collector.last_success = int(time.time())
+        server.collector.last_error = ""
+        server.collector.failures = 0
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        port = server.server_address[1]
+        auth_h = {"Authorization": "Bearer test-web-token-123456"}
+        db_calls = []
+        orig_summary = server.store.summary
+
+        def counting_summary(*args, **kwargs):
+            db_calls.append(args)
+            return orig_summary(*args, **kwargs)
+
+        try:
+            with mock.patch.object(server.store, "summary", side_effect=counting_summary):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    # 1) 首次请求：connected=True，记录弱 ETag。
+                    conn.request("GET", "/api/summary?range=30d", headers=auth_h)
+                    r1 = conn.getresponse()
+                    self.assertEqual(r1.status, 200)
+                    etag_ok = r1.getheader("ETag")
+                    self.assertTrue(etag_ok and etag_ok.startswith('W/"'))
+                    p1 = json.loads(r1.read().decode("utf-8"))
+                    self.assertTrue(p1["collector"]["connected"])
+                    self.assertEqual(p1["collector"]["failures"], 0)
+
+                    # 2) collector 状态未变且在 TTL 内：命中 304 且无额外 DB 扫描。
+                    conn.request("GET", "/api/summary?range=30d", headers={**auth_h, "If-None-Match": etag_ok})
+                    r2 = conn.getresponse()
+                    self.assertEqual(r2.status, 304)
+                    r2.read()
+
+                    # 3) TTL 期内模拟采集故障：带旧 ETag 不得返 304，必须返 200 及最新故障状态。
+                    server.collector.last_error = "connection refused"
+                    server.collector.failures = 3
+                    conn.request("GET", "/api/summary?range=30d", headers={**auth_h, "If-None-Match": etag_ok})
+                    r3 = conn.getresponse()
+                    self.assertEqual(r3.status, 200)
+                    etag_err = r3.getheader("ETag")
+                    self.assertNotEqual(etag_err, etag_ok)
+                    p3 = json.loads(r3.read().decode("utf-8"))
+                    self.assertFalse(p3["collector"]["connected"])
+                    self.assertEqual(p3["collector"]["failures"], 3)
+                    self.assertEqual(p3["collector"]["last_error"], "connection refused")
+
+                    # 4) TTL 期内模拟采集恢复：带故障 ETag 必须返 200 及 connected=True。
+                    server.collector.last_error = ""
+                    server.collector.failures = 0
+                    conn.request("GET", "/api/summary?range=30d", headers={**auth_h, "If-None-Match": etag_err})
+                    r4 = conn.getresponse()
+                    self.assertEqual(r4.status, 200)
+                    p4 = json.loads(r4.read().decode("utf-8"))
+                    self.assertTrue(p4["collector"]["connected"])
+                    self.assertEqual(p4["collector"]["failures"], 0)
+                finally:
+                    conn.close()
+            # 全部 4 次请求共享同一次 DB 摘要扫描。
+            self.assertEqual(len(db_calls), 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+            server.store.close()
+
+
 if __name__ == "__main__":
     unittest.main()
