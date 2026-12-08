@@ -198,10 +198,12 @@ audit_export json 7d "$OUTPUT"
             "poll_interval": 1,
             "retention_days": 90,
         }
-        script = functions("src/audit.sh", "audit_set") + '''
+        script = functions("src/audit.sh", "audit_set", "_audit_run_python") + '''
 err() { printf '%s\\n' "$*" >&2; exit 1; }
 audit_require_root() { :; }
 audit_service_action() { return 0; }
+audit_service_is_ready() { return 0; }
+audit_sync_permissions() { :; }
 python3() { return 0; }
 audit_set "$OPTION" "$VALUE"
 '''
@@ -237,10 +239,11 @@ audit_set "$OPTION" "$VALUE"
             "poll_interval": 1, "retention_days": 90,
         }
         (self.root / "config.json").write_text(json.dumps(config), encoding="utf-8")
-        script = functions("src/audit.sh", "audit_validate_listen", "audit_validate_port", "audit_set") + '''
+        script = functions("src/audit.sh", "audit_validate_listen", "audit_validate_port", "audit_set", "_audit_run_python") + '''
 err() { printf '%s\\n' "$*" >&2; exit 1; }
 audit_require_root() { :; }
 audit_service_action() { return 0; }
+audit_service_is_ready() { return 0; }
 audit_sync_permissions() { :; }
 is_test() { [[ $1 == port && $2 =~ ^[0-9]+$ && $2 -ge 1 && $2 -le 65535 ]] && echo 1; }
 audit_set "$OPTION" "$VALUE"
@@ -397,13 +400,212 @@ download sh v1.18
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue((target / "sing-box.sh").exists())
 
+    def test_audit_set_rolls_back_on_unready_service_and_preserves_profile_fields(self):
+        config = {
+            "listen": "127.0.0.1",
+            "port": 9091,
+            "database": (self.root / "audit.db").as_posix(),
+            "config_dir": self.conf.as_posix(),
+            "collector_url": "http://127.0.0.1:9090",
+            "web_token": "0123456789abcdef0123456789abcdef",
+            "poll_interval": 5,
+            "flush_interval": 10,
+            "sqlite_mmap_mb": 64,
+            "sqlite_cache_mb": 8,
+            "sqlite_reader_cache_mb": 4,
+            "sqlite_read_slots": 4,
+            "sqlite_temp_store": "file",
+            "retention_days": 90,
+        }
+        script = functions("src/audit.sh", "audit_validate_port", "audit_config_get", "audit_set", "_audit_run_python") + '''
+err() { printf '%s\\n' "$*" >&2; exit 1; }
+audit_require_root() { :; }
+audit_service_action() { printf 'action=%s\\n' "$1" >>"$RESTART_LOG"; return 0; }
+audit_service_is_ready() { printf 'ready=%s:%s\\n' "$1" "$2" >>"$RESTART_LOG"; [[ $READY_OK == 1 ]]; }
+audit_sync_permissions() { :; }
+python3() { return 0; }
+is_test() { [[ $1 == port && $2 =~ ^[0-9]+$ && $2 -ge 1 && $2 -le 65535 ]] && echo 1; }
+audit_set "$OPTION" "$VALUE"
+'''
+        log = self.root / "audit-restart.log"
+        (self.root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        ok = self.run_shell(script, OPTION="refresh", VALUE="25", READY_OK="1", RESTART_LOG=log.as_posix())
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        saved = json.loads((self.root / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["refresh_interval"], 25)
+        for key in ("flush_interval", "sqlite_mmap_mb", "sqlite_cache_mb", "sqlite_reader_cache_mb", "sqlite_read_slots", "sqlite_temp_store"):
+            self.assertEqual(saved[key], config[key], key)
+
+        log.unlink()
+        fail = self.run_shell(script, OPTION="port", VALUE="9099", READY_OK="0", RESTART_LOG=log.as_posix())
+        self.assertNotEqual(fail.returncode, 0)
+        restored = json.loads((self.root / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(restored["port"], 9091)
+        log_text = log.read_text(encoding="utf-8")
+        self.assertIn("ready=127.0.0.1:9099", log_text)
+        self.assertEqual(log_text.count("action=restart"), 2)
+
+    def test_audit_local_wget_unsets_proxy_without_busybox_flag(self):
+        script = functions("src/audit.sh", "audit_service_is_ready", "audit_export") + '''
+sleep() { :; }
+systemctl() { return 0; }
+audit_config_get() {
+    case $1 in
+    .listen) printf '127.0.0.1\\n' ;;
+    .port) printf '9091\\n' ;;
+    .web_token) printf 'secret-token-value-1234\\n' ;;
+    esac
+}
+_wget() {
+    printf 'proxy=%s|%s args=%s\\n' "${http_proxy:-}" "${HTTP_PROXY:-}" "$*" >>"$WGET_LOG"
+    while [[ $# -gt 0 ]]; do
+        if [[ $1 == -O ]]; then
+            printf '{"ok":true}\\n' >"$2"
+            return 0
+        fi
+        shift
+    done
+    printf '{"ok":true}\\n'
+}
+is_systemd=1
+is_audit_name=sing-box-audit
+audit_service_is_ready 127.0.0.1 9091 || exit 1
+audit_export json 1h "$OUT_FILE" || exit 1
+'''
+        wget_log = self.root / "wget.log"
+        out_file = self.root / "out.json"
+        res = self.run_shell(
+            script, WGET_LOG=wget_log.as_posix(), OUT_FILE=out_file.as_posix(),
+            http_proxy="http://198.51.100.2:8080", HTTP_PROXY="http://198.51.100.2:8080",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        logged = wget_log.read_text(encoding="utf-8")
+        self.assertNotIn("198.51.100.2", logged)
+        self.assertNotIn("--no-proxy", logged)
+        self.assertEqual(logged.count("proxy=|"), 2)
+
+    def test_dns_and_log_set_prevent_injection_and_write_atomically(self):
+        dns_src = (ROOT / "src/dns.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
+        dns_script = dns_src + "\n" + functions("src/core.sh", "write_config") + '''
+manage() { :; }
+dns_set set "$DNS_INPUT"
+'''
+        payload = '1.1.1.1"},{tag:"evil'
+        for ver in ("1.12.0", "1.10.0"):
+            with self.subTest(ver=ver):
+                (self.root / "config.json").write_text("{}\n", encoding="utf-8")
+                res = self.run_shell(dns_script, is_core_ver=ver, DNS_INPUT=payload)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                parsed = json.loads((self.root / "config.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(parsed["dns"]["servers"]), 2)
+                field = "server" if ver == "1.12.0" else "address"
+                self.assertEqual(parsed["dns"]["servers"][0][field], payload)
+
+        (self.root / "config.json").write_text('{"keep":true}\n', encoding="utf-8")
+        bad_ws = self.run_shell(dns_script, is_core_ver="1.12.0", DNS_INPUT="1.1.1.1 8.8.8.8")
+        self.assertNotEqual(bad_ws.returncode, 0)
+        self.assertEqual(json.loads((self.root / "config.json").read_text(encoding="utf-8")), {"keep": True})
+
+        log_src = (ROOT / "src/log.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
+        log_script = log_src + "\n" + functions("src/core.sh", "write_config") + '''
+manage() { :; }
+log_set "$LOG_INPUT"
+'''
+        (self.root / "config.json").write_text('{"keep":true}\n', encoding="utf-8")
+        bad_re = self.run_shell(log_script, LOG_INPUT=".*", is_log_dir=(self.root / "log").as_posix())
+        self.assertNotEqual(bad_re.returncode, 0)
+        self.assertEqual(json.loads((self.root / "config.json").read_text(encoding="utf-8")), {"keep": True})
+
+        ok_log = self.run_shell(log_script, LOG_INPUT="warn", is_log_dir=(self.root / "log").as_posix())
+        self.assertEqual(ok_log.returncode, 0, ok_log.stderr)
+        self.assertEqual(json.loads((self.root / "config.json").read_text(encoding="utf-8"))["log"]["level"], "warn")
+
+    def test_core_reality_key_change_validates_with_jq_and_cleans_temp(self):
+        tmp_dir = self.root / "key-tmp"
+        tmp_dir.mkdir()
+        reality_cfg = {
+            "inbounds": [{
+                "type": "vless",
+                "listen_port": 443,
+                "tls": {"enabled": True, "reality": {"enabled": True, "private_key": "old-key"}},
+            }]
+        }
+        orig_text = json.dumps(reality_cfg)
+        (self.conf / "reality.json").write_text(orig_text, encoding="utf-8")
+        good_priv = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        good_pub = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+        script = functions("src/core.sh", "change") + '''
+err() { printf '%s\\n' "$*" >&2; exit 1; }
+info() { is_config_file=reality.json; is_reality=1; net=reality; }
+get() { is_config_file=reality.json; is_reality=1; net=reality; }
+add() { printf 'ADD:%s:%s\\n' "$is_private_key" "$is_public_key"; }
+fake_core() {
+    local val
+    val=$(jq -r '.inbounds[0].tls.reality.private_key // ""' "$3")
+    [[ $val == "$ALLOW_PRIV" || $val == "$ALLOW_PUB" ]]
+}
+change_list=(null)
+is_change_id=9
+change reality key "$NEW_PRIV" "$NEW_PUB"
+'''
+        bad = self.run_shell(
+            script, TMPDIR=tmp_dir.as_posix(),
+            NEW_PRIV=good_priv, NEW_PUB="not-valid-key!",
+            ALLOW_PRIV=good_priv, ALLOW_PUB=good_pub,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("Public key", bad.stderr)
+        self.assertEqual((self.conf / "reality.json").read_text(encoding="utf-8"), orig_text)
+        self.assertEqual(list(tmp_dir.glob("sing-box-key.*")), [])
+
+        ok = self.run_shell(
+            script, TMPDIR=tmp_dir.as_posix(),
+            NEW_PRIV=good_priv, NEW_PUB=good_pub,
+            ALLOW_PRIV=good_priv, ALLOW_PUB=good_pub,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn(f"ADD:{good_priv}:{good_pub}", ok.stdout)
+        self.assertEqual(list(tmp_dir.glob("sing-box-key.*")), [])
+
+    def test_import_in_conf_preserves_source_on_failure_and_backs_up_on_success(self):
+        legacy = {
+            "inbounds": [{
+                "protocol": "vless",
+                "port": 8443,
+                "settings": {"clients": [{"id": "11111111-1111-1111-1111-111111111111"}]},
+                "streamSettings": {"network": "tcp", "security": "none"},
+            }]
+        }
+        script = functions("src/import.sh", "in_conf") + '''
+warn() { printf 'WARN:%s\\n' "$*" >&2; }
+add() { return "$ADD_RC"; }
+in_conf "$SRC_FILE"
+'''
+        src_fail = self.root / "legacy-fail.json"
+        src_fail.write_text(json.dumps(legacy), encoding="utf-8")
+        res_fail = self.run_shell(script, SRC_FILE=src_fail.as_posix(), ADD_RC="1")
+        self.assertNotEqual(res_fail.returncode, 0)
+        self.assertTrue(src_fail.exists())
+        self.assertFalse((self.root / "backups" / "import" / "legacy-fail.json").exists())
+
+        src_ok = self.root / "legacy-ok.json"
+        src_ok.write_text(json.dumps(legacy), encoding="utf-8")
+        res_ok = self.run_shell(script, SRC_FILE=src_ok.as_posix(), ADD_RC="0")
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertFalse(src_ok.exists())
+        self.assertTrue((self.root / "backups" / "import" / "legacy-ok.json").exists())
+
 
 ACL_FUNCTIONS = (
-    "acl_addr_family", "acl_trim", "acl_validate_cidr", "acl_state_load", "acl_collect_ports",
-    "acl_render_nft", "acl_render_iptables", "acl_join_ports", "acl_nft_apply",
-    "acl_write_rules", "acl_backend_detect", "acl_iptables_apply", "acl_ports_ok",
-    "acl_apply", "acl_apply_locked", "acl_require_root", "acl_check_conflicts",
-    "acl_frontend_detect", "acl_print_ports", "acl_state_save",
+    "acl_addr_family", "acl_trim", "acl_validate_cidr", "acl_state_load",
+    "_acl_state_save_locked", "acl_state_save", "acl_nft_usable", "acl_iptables_bin",
+    "acl_ipv6_usable", "acl_ipset_usable", "acl_backend_detect", "acl_frontend_detect",
+    "acl_check_conflicts", "acl_collect_caddy_site_ports", "acl_collect_ports",
+    "acl_ports_ok", "acl_print_ports", "acl_join_ports", "acl_port_chunks",
+    "acl_render_nft", "acl_render_ipset", "acl_render_iptables", "acl_write_rules",
+    "acl_nft_apply", "acl_nft_remove", "acl_iptables_chain_ok", "acl_iptables_apply",
+    "acl_iptables_jump_indices", "acl_iptables_jump", "acl_iptables_remove",
+    "acl_apply_locked", "acl_apply", "_acl_remove_locked", "acl_remove", "acl_require_root",
 )
 ACL_GLOBALS = re.search(  # 模块顶部的变量定义, 抽取函数时需要一并注入
     r"(?ms)^acl_table=.*?(?=^acl_state_load\(\) \{)",
@@ -438,7 +640,7 @@ class AclTests(unittest.TestCase):
         (self.conf / name).write_text(json.dumps({"inbounds": [inbound]}), encoding="utf-8")
 
     def acl_script(self, body):
-        return ACL_GLOBALS + "\n" + functions("src/acl.sh", *ACL_FUNCTIONS) + body
+        return ACL_GLOBALS + "\n" + functions("src/acl.sh", *ACL_FUNCTIONS) + "\n" + body
 
     def run_acl(self, body, **variables):
         env = os.environ.copy()
@@ -454,7 +656,7 @@ class AclTests(unittest.TestCase):
         env["CMD_LOG"] = (self.root / "commands.log").as_posix()
         if os.name == "nt":
             for key in ("is_core_dir", "is_conf_dir", "acl_state_dir", "acl_state", "acl_rules",
-                        "CMD_LOG", "is_sh_dir", "SH_DIR"):
+                        "CMD_LOG", "is_sh_dir", "SH_DIR", "is_caddy_conf", "is_caddy_dir", "is_caddyfile"):
                 if key in env and re.match(r"^[A-Za-z]:[/\\]", env[key]):
                     env[key] = "/" + env[key][0].lower() + env[key][2:].replace("\\", "/")
         prelude = '''
@@ -543,20 +745,29 @@ acl_render_nft
         self.assertEqual(result.returncode, 0, result.stderr)
         rules = result.stdout
         self.assertIn("table inet nftables_singbox_acl {", rules)
+        self.assertIn("set ports {", rules)
+        self.assertIn("elements = { 8443 }", rules)
+        self.assertIn("set allow_v4 {", rules)
+        self.assertIn("flags interval", rules)
+        self.assertIn("auto-merge", rules)
+        self.assertIn("elements = { 203.0.113.7 }", rules)
+        self.assertIn("set allow_v6 {", rules)
+        self.assertIn("elements = { 2001:db8::/32 }", rules)
         self.assertIn("policy accept;", rules)
         self.assertIn('iifname "lo" accept', rules)
         self.assertIn("ct state established,related accept", rules)
-        self.assertIn("tcp dport { 8443 } ip saddr { 203.0.113.7 } accept", rules)
-        self.assertIn("tcp dport { 8443 } ip6 saddr { 2001:db8::/32 } accept", rules)
-        self.assertIn("udp dport { 8443 } ip saddr { 203.0.113.7 } accept", rules)
-        self.assertIn("tcp dport { 8443 } drop", rules)
-        self.assertIn("udp dport { 8443 } drop", rules)
+        self.assertIn("tcp dport @ports ip saddr @allow_v4 accept", rules)
+        self.assertIn("udp dport @ports ip saddr @allow_v4 accept", rules)
+        self.assertIn("tcp dport @ports ip6 saddr @allow_v6 accept", rules)
+        self.assertIn("udp dport @ports ip6 saddr @allow_v6 accept", rules)
+        self.assertIn("tcp dport @ports drop", rules)
+        self.assertIn("udp dport @ports drop", rules)
         self.assertNotIn("policy drop", rules)
         self.assertNotIn("flush ruleset", rules)
-        self.assertNotIn("203.0.113.7", rules.split("ip6 saddr")[1].split("\n")[0])
+        self.assertNotIn("203.0.113.7", rules.split("set allow_v6")[1].split("}")[0])
 
     def test_nftables_rules_handle_single_stack_and_multiple_ips(self):
-        self.write_state(["203.0.113.7", "198.51.100.0/24"])
+        self.write_state(["203.0.113.7", "198.51.100.0/24", "203.0.113.7"])
         self.write_inbound("reality-8443.json", "vless", 8443)
         script = self.acl_script('''
 acl_state_load
@@ -566,8 +777,11 @@ acl_render_nft
         result = self.run_acl(script)
         self.assertEqual(result.returncode, 0, result.stderr)
         rules = result.stdout
-        self.assertIn("tcp dport { 8443 } ip saddr { 203.0.113.7,198.51.100.0/24 } accept", rules)
-        self.assertIn("udp dport { 8443 } ip saddr { 203.0.113.7,198.51.100.0/24 } accept", rules)
+        self.assertIn("set allow_v4 {", rules)
+        self.assertIn("elements = { 203.0.113.7,198.51.100.0/24 }", rules)
+        self.assertIn("tcp dport @ports ip saddr @allow_v4 accept", rules)
+        self.assertIn("udp dport @ports ip saddr @allow_v4 accept", rules)
+        self.assertNotIn("set allow_v6", rules)
         self.assertNotIn("ip6 saddr", rules)
         self.assertNotIn("{  }", rules)
 
@@ -575,7 +789,12 @@ acl_render_nft
         result6 = self.run_acl(script)
         self.assertEqual(result6.returncode, 0, result6.stderr)
         rules6 = result6.stdout
-        self.assertIn("tcp dport { 8443 } ip6 saddr { 2001:db8::1,2001:db8::/32 } accept", rules6)
+        self.assertIn("set allow_v6 {", rules6)
+        self.assertIn("auto-merge", rules6)
+        self.assertIn("elements = { 2001:db8::1,2001:db8::/32 }", rules6)
+        self.assertIn("tcp dport @ports ip6 saddr @allow_v6 accept", rules6)
+        self.assertIn("udp dport @ports ip6 saddr @allow_v6 accept", rules6)
+        self.assertNotIn("set allow_v4", rules6)
         self.assertNotIn("ip saddr", rules6)
         self.assertNotIn("{  }", rules6)
 
@@ -671,6 +890,512 @@ acl_ports_ok
         result = self.run_acl(body)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("没有找到需要保护的监听端口", result.stderr)
+
+    def test_state_save_load_roundtrip_and_legacy_nested_array_compat(self):
+        script = self.acl_script('''
+acl_enabled=true
+acl_backend=nft
+acl_ignore_conflicts=false
+acl_allow=("203.0.113.7" "198.51.100.0/24" "2001:db8::/32")
+acl_state_save || exit 1
+acl_allow=()
+acl_state_load
+printf 'ENABLED=%s BACKEND=%s COUNT=%d ITEMS=%s\\n' "$acl_enabled" "$acl_backend" "${#acl_allow[@]}" "${acl_allow[*]}"
+''')
+        result = self.run_acl(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        saved = json.loads(self.state.read_text(encoding="utf-8"))
+        # 必须是一维字符串数组, 绝不能嵌套成 [[...]].
+        self.assertEqual(saved["allow"], ["203.0.113.7", "198.51.100.0/24", "2001:db8::/32"])
+        self.assertIn("ENABLED=true BACKEND=nft COUNT=3 ITEMS=203.0.113.7 198.51.100.0/24 2001:db8::/32", result.stdout)
+
+        # 空列表写为 [] 而非 [[]].
+        empty_res = self.run_acl(self.acl_script('''
+acl_enabled=false
+acl_backend=auto
+acl_allow=()
+acl_state_save || exit 1
+'''))
+        self.assertEqual(empty_res.returncode, 0, empty_res.stderr)
+        self.assertEqual(json.loads(self.state.read_text(encoding="utf-8"))["allow"], [])
+
+        # 自动兼容修复历史 [[...]] 畸形数据.
+        self.state.write_text(json.dumps({
+            "enabled": True, "backend": "auto", "allow": [[" 203.0.113.7 ", "2001:db8::/32"]],
+        }), encoding="utf-8")
+        legacy_res = self.run_acl(self.acl_script('''
+acl_state_load
+printf 'COUNT=%d ITEMS=%s\\n' "${#acl_allow[@]}" "${acl_allow[*]}"
+'''))
+        self.assertEqual(legacy_res.returncode, 0, legacy_res.stderr)
+        self.assertIn("COUNT=2 ITEMS=203.0.113.7 2001:db8::/32", legacy_res.stdout)
+
+    def test_collect_ports_reads_all_inbounds_and_caddy_custom_site_ports(self):
+        (self.conf / "multi.json").write_text(json.dumps({
+            "inbounds": [
+                {"type": "vless", "listen_port": 8443, "listen": "::"},
+                {"type": "hysteria2", "listen_port": 9443, "listen": "0.0.0.0"},
+                {"type": "trojan", "listen_port": 10001, "listen": "127.0.0.1"},
+                {"type": "tun", "listen_port": 10002},
+            ]
+        }), encoding="utf-8")
+        caddy_conf = self.root / "caddy-sites"
+        caddy_conf.mkdir()
+        (caddy_conf / "site.conf").write_text(
+            "example.com:2053 {\n    reverse_proxy /ws 127.0.0.1:10001\n}\n",
+            encoding="utf-8",
+        )
+        res = self.run_acl(
+            self.acl_script("acl_collect_ports\nprintf 'PORTS=%s\\nSKIP=%s\\n' \"${acl_ports[*]}\" \"${acl_ports_skipped[*]}\"\n"),
+            is_caddy="1", is_https_port="443", is_caddy_conf=caddy_conf.as_posix(),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("PORTS=443 2053 8443 9443", res.stdout)
+        self.assertIn("SKIP=10001", res.stdout)
+
+    def test_apply_locked_checks_nft_policy_drop_and_rolls_back_ipv4_on_ipv6_failure(self):
+        self.write_state(["203.0.113.7", "2001:db8::/32"])
+        self.write_inbound("reality-8443.json", "vless", 8443)
+        nft_conflict = self.run_acl(self.acl_script('''
+acl_backend_detect() { echo nft; }
+acl_frontend_detect() { acl_frontend=; }
+nft() {
+    if [[ $1 == -a && $2 == list && $3 == chains ]]; then
+        printf 'table inet filter {\\n\\tchain input {\\n\\t\\ttype filter hook input priority 0; policy drop;\\n\\t}\\n}\\n'
+        return 0
+    fi
+    return 0
+}
+acl_apply_locked ""
+'''))
+        self.assertNotEqual(nft_conflict.returncode, 0)
+        self.assertIn("policy drop", nft_conflict.stdout + nft_conflict.stderr)
+
+        rb_res = self.run_acl(self.acl_script('''
+acl_backend_detect() { echo iptables-legacy; }
+acl_frontend_detect() { acl_frontend=; }
+acl_ipset_usable() { return 1; }
+acl_ipv6_usable() { return 0; }
+ip6tables-restore() { cat >/dev/null; return 1; }
+acl_apply_locked ""
+'''))
+        self.assertNotEqual(rb_res.returncode, 0)
+        log = (self.root / "commands.log").read_text(encoding="utf-8")
+        self.assertIn("iptables -w -F SB_ACL", log)
+        self.assertIn("iptables -w -X SB_ACL", log)
+
+
+@unittest.skipUnless(BASH, "Bash is required for standalone shell tests")
+class BashOnlyScriptTests(unittest.TestCase):
+    """不依赖 jq 的纯 Bash 回归测试, 可在 Windows Git Bash 与 Linux 上直接执行."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="sing-box-bash-test-")
+        self.root = Path(self.temp.name).resolve()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _to_bash_path(self, path):
+        value = Path(path).as_posix()
+        if os.name == "nt" and re.match(r"^[A-Za-z]:[/\\]", value):
+            return "/" + value[0].lower() + value[2:].replace("\\", "/")
+        return value
+
+    def run_bash(self, script, **variables):
+        env = os.environ.copy()
+        for key, value in variables.items():
+            text = str(value)
+            if os.name == "nt" and re.match(r"^[A-Za-z]:[/\\]", text):
+                text = "/" + text[0].lower() + text[2:].replace("\\", "/")
+            env[key] = text
+        return subprocess.run(
+            [BASH, "--noprofile", "--norc"], input=script,
+            text=True, encoding="utf-8", capture_output=True, env=env, timeout=20,
+        )
+
+    def test_acl_standalone_paths_never_freeze_to_root_acl(self):
+        source = (ROOT / "src/acl.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
+        init_only = source.split("    case ${1,,} in\n", 1)[0] + (
+            "    printf 'DIR=%s|STATE=%s|RULES=%s|LOCK=%s|CADDY=%s|HTTPS=%s\\n' "
+            "\"$acl_state_dir\" \"$acl_state\" \"$acl_rules\" \"$acl_lock_file\" "
+            "\"${is_caddy:-0}\" \"${is_https_port:-}\"\n"
+            "    exit 0\nfi\n"
+        )
+        default_res = self.run_bash(init_only, is_core="", is_core_dir="")
+        self.assertEqual(default_res.returncode, 0, default_res.stderr)
+        self.assertIn("DIR=/etc/sing-box/acl|STATE=/etc/sing-box/acl/config.json|RULES=/etc/sing-box/acl/rules.nft|LOCK=/etc/sing-box/acl/.lock", default_res.stdout)
+
+        caddy_dir = self.root / "caddy"
+        caddy_dir.mkdir()
+        caddy_bin = self.root / "caddy-bin"
+        caddy_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        caddyfile = caddy_dir / "Caddyfile"
+        caddyfile.write_text("{\n  https_port 2443\n}\n", encoding="utf-8")
+        custom_res = self.run_bash(
+            init_only, is_core="", is_core_dir=self.root,
+            is_caddy_bin=caddy_bin, is_caddy_dir=caddy_dir, is_caddyfile=caddyfile,
+        )
+        self.assertEqual(custom_res.returncode, 0, custom_res.stderr)
+        expected_dir = self._to_bash_path(self.root / "acl")
+        self.assertIn(f"DIR={expected_dir}|", custom_res.stdout)
+        self.assertIn("CADDY=1|HTTPS=2443", custom_res.stdout)
+
+    def test_acl_addr_family_pure_bash_strict_ipv4_and_ipv6(self):
+        valid = {
+            "203.0.113.7": "ipv4", "0.0.0.0/0": "ipv4", "198.51.100.0/24": "ipv4",
+            "::1": "ipv6", "::/0": "ipv6", "2001:db8::/32": "ipv6",
+            "2001:0db8:0000:0000:0000:0000:0000:0001": "ipv6",
+            "::ffff:192.0.2.1": "ipv6", "::192.0.2.1": "ipv6",
+        }
+        invalid = [
+            "08.1.1.1", "192.168.08.1", "1.2.3.256", "1.2.3.4/33",
+            "::::", "1::2::3", "1:2:3", "12345::1", ":1:2", "1:2:", "2001:db8::/129",
+        ]
+        body = functions("src/acl.sh", "acl_addr_family") + "\n" + "\n".join(
+            f'printf "%s=%s\\n" {shlex.quote(v)} "$(acl_addr_family {shlex.quote(v)})"'
+            for v in list(valid) + invalid
+        )
+        res = self.run_bash(body)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stderr.strip(), "")
+        for val, fam in valid.items():
+            self.assertIn(f"{val}={fam}", res.stdout, val)
+        for val in invalid:
+            self.assertIn(f"{val}=invalid", res.stdout, val)
+
+    def test_acl_iptables_16_plus_ports_chunking_and_ipset_render(self):
+        body = (
+            ACL_GLOBALS + "\n"
+            + functions("src/acl.sh", "acl_addr_family", "acl_join_ports", "acl_port_chunks",
+                        "acl_render_iptables", "acl_render_ipset")
+            + '''
+acl_ports=($(seq 8001 8018))
+acl_allow=("203.0.113.7" "203.0.113.7" "2001:db8::/32")
+echo "---PLAIN---"
+acl_render_iptables 4 0
+echo "---IPSET-IPT---"
+acl_render_iptables 4 1
+echo "---IPSET-SCRIPT---"
+acl_render_ipset 4
+'''
+        )
+        res = self.run_bash(body, is_core_dir=self.root)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        chunk1 = ",".join(str(p) for p in range(8001, 8016))
+        chunk2 = "8016,8017,8018"
+        plain = res.stdout.split("---PLAIN---")[1].split("---IPSET-IPT---")[0]
+        self.assertIn(f"-A SB_ACL -s 203.0.113.7 -p tcp -m multiport --dports {chunk1} -j ACCEPT", plain)
+        self.assertIn(f"-A SB_ACL -s 203.0.113.7 -p tcp -m multiport --dports {chunk2} -j ACCEPT", plain)
+        self.assertEqual(plain.count(f"-s 203.0.113.7 -p tcp -m multiport --dports {chunk1}"), 1)
+        self.assertIn(f"-A SB_ACL -p udp -m multiport --dports {chunk2} -j DROP", plain)
+        for line in plain.splitlines():
+            if "--dports " in line:
+                dports = line.split("--dports ", 1)[1].split()[0].split(",")
+                self.assertLessEqual(len(dports), 15)
+        ipset_ipt = res.stdout.split("---IPSET-IPT---")[1].split("---IPSET-SCRIPT---")[0]
+        self.assertIn(f"-A SB_ACL -m set --match-set sb_acl_v4 src -p tcp -m multiport --dports {chunk1} -j ACCEPT", ipset_ipt)
+        ipset_script = res.stdout.split("---IPSET-SCRIPT---")[1]
+        self.assertIn("add sb_acl_v4_tmp 203.0.113.7 -exist", ipset_script)
+        self.assertIn("swap sb_acl_v4_tmp sb_acl_v4", ipset_script)
+
+    def test_acl_iptables_jump_dedup_comment_and_remove(self):
+        log_file = self.root / "ipt.log"
+        body = (
+            ACL_GLOBALS + "\n"
+            + functions("src/acl.sh", "acl_iptables_jump_indices", "acl_iptables_jump", "acl_iptables_remove")
+            + '''
+err() { printf '%s\\n' "$*" >&2; exit 1; }
+iptables() {
+    if [[ $2 == -S && $3 == INPUT ]]; then
+        printf '%s\\n' "$FAKE_INPUT"
+        return 0
+    fi
+    if [[ $2 == -m && $3 == comment && $4 == --help ]]; then
+        return 0
+    fi
+    printf 'iptables %s\\n' "$*" >>"$LOG_FILE"
+    return 0
+}
+ip6tables() { return 0; }
+"$@"
+'''
+        )
+        # 情况 1: 第 1 条已是唯一跳转 -> 零改动
+        already_ok = "-P INPUT ACCEPT\n-A INPUT -m comment --comment \"singbox-acl\" -j SB_ACL\n-A INPUT -p tcp --dport 22 -j ACCEPT"
+        r1 = self.run_bash(body + "\nacl_iptables_jump iptables\n", FAKE_INPUT=already_ok, LOG_FILE=log_file)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertFalse(log_file.exists())
+
+        # 情况 2: 存在重复/偏移跳转 (第 2 条带 comment, 第 4 条不带 comment) -> 先 -I INPUT 1 再倒序删 5、3
+        dups = (
+            "-P INPUT ACCEPT\n"
+            "-A INPUT -p tcp --dport 22 -j ACCEPT\n"
+            "-A INPUT -m comment --comment \"singbox-acl\" -j SB_ACL\n"
+            "-A INPUT -i lo -j ACCEPT\n"
+            "-A INPUT -j SB_ACL"
+        )
+        r2 = self.run_bash(body + "\nacl_iptables_jump iptables\n", FAKE_INPUT=dups, LOG_FILE=log_file)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        lines = log_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines, [
+            "iptables -w -I INPUT 1 -m comment --comment singbox-acl -j SB_ACL",
+            "iptables -w -D INPUT 5",
+            "iptables -w -D INPUT 3",
+        ])
+
+        # 情况 3: 卸载按行号倒序删除 (4, 2) 再 -F/-X
+        log_file.unlink()
+        r3 = self.run_bash(body + "\nacl_iptables_remove\n", FAKE_INPUT=dups, LOG_FILE=log_file)
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        rm_lines = log_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(rm_lines[:4], [
+            "iptables -w -D INPUT 4",
+            "iptables -w -D INPUT 2",
+            "iptables -w -F SB_ACL",
+            "iptables -w -X SB_ACL",
+        ])
+
+    def test_acl_collect_caddy_site_ports(self):
+        caddy_conf = self.root / "233boy"
+        caddy_conf.mkdir()
+        (caddy_conf / "a.conf").write_text(
+            "# ignored.example:7777 {\n"
+            "site1.example:8443 {\n"
+            "    reverse_proxy /ws 127.0.0.1:10000 {\n"
+            "    }\n"
+            "}\n"
+            "https://a.example:2053, b.example:2083 { # inline comment\n"
+            "}\n"
+            "[2001:db8::1]:9443 {\n"
+            "}\n"
+            "http://plain.example:8080 {\n"
+            "}\n"
+            "acme.example:80 {\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        body = functions("src/acl.sh", "acl_collect_caddy_site_ports") + '''
+acl_ports=()
+acl_collect_caddy_site_ports "$CADDY_CONF"
+printf '%s\\n' "${acl_ports[@]}" | sort -n -u | tr '\\n' ' '
+'''
+        res = self.run_bash(body, CADDY_CONF=caddy_conf)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "2053 2083 8443 9443")
+
+    def test_audit_detect_profile_tiers_and_fallback(self):
+        script = functions("src/audit.sh", "audit_detect_profile") + '''
+nproc() { echo "$FAKE_CPUS"; }
+audit_detect_profile
+printf '%s,%s,%s,%s,%s,%s,%s\\n' \
+    "$audit_poll_interval" "$audit_flush_interval" "$audit_sqlite_mmap_mb" \
+    "$audit_sqlite_cache_mb" "$audit_sqlite_reader_cache_mb" \
+    "$audit_sqlite_read_slots" "$audit_sqlite_temp_store"
+'''
+        cases = [
+            (512, 2, "5,10,64,8,4,4,file"),
+            (2048, 1, "5,10,64,8,4,4,file"),
+            (2048, 2, "3,5,128,16,8,6,memory"),
+            (8192, 4, "2,5,256,32,16,6,memory"),
+            (None, 1, "3,5,128,16,8,6,memory"),
+        ]
+        for mem_mb, cpus, expected in cases:
+            with self.subTest(mem_mb=mem_mb, cpus=cpus):
+                memfile = self.root / f"mem-{mem_mb}.info"
+                if mem_mb is not None:
+                    memfile.write_text(f"MemTotal:       {mem_mb * 1024} kB\n", encoding="utf-8")
+                res = self.run_bash(script, is_audit_meminfo_file=memfile, FAKE_CPUS=str(cpus))
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout.strip(), expected)
+
+    def test_bbr_kernel_parsing_and_tiered_sysctl(self):
+        bbr_src = (ROOT / "src/bbr.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
+        ver_script = bbr_src + '''
+for r in 4.9.0 4.9-1 4.9-08 4.19-rc1 5.15.0 6.12.1; do
+    _bbr_kernel_supported "$r" || { echo "FAIL_GOOD:$r"; exit 1; }
+done
+for r in 4.08.5 4.8.99 3.10.0-1160 invalid; do
+    _bbr_kernel_supported "$r" && { echo "FAIL_BAD:$r"; exit 1; }
+done
+echo "OK"
+'''
+        r_ver = self.run_bash(ver_script)
+        self.assertEqual(r_ver.returncode, 0, r_ver.stdout + r_ver.stderr)
+        self.assertEqual(r_ver.stderr.strip(), "")
+        self.assertIn("OK", r_ver.stdout)
+
+        for mem_mb, buf, ct in ((512, "4194304", "65536"), (2048, "16777216", "262144"), (8192, "33554432", "1048576")):
+            with self.subTest(mem_mb=mem_mb):
+                out_ct = self.run_bash(bbr_src + f"\n_bbr_render_sysctl {mem_mb} 1\n")
+                self.assertEqual(out_ct.returncode, 0, out_ct.stderr)
+                text = out_ct.stdout
+                self.assertLess(text.index("net.core.default_qdisc = fq"), text.index("net.ipv4.tcp_congestion_control = bbr"))
+                self.assertIn(f"net.core.rmem_max = {buf}", text)
+                self.assertIn(f"net.netfilter.nf_conntrack_max = {ct}", text)
+                self.assertIn("net.ipv4.tcp_mtu_probing = 1", text)
+                self.assertIn("net.ipv4.tcp_notsent_lowat = 131072", text)
+                out_noct = self.run_bash(bbr_src + f"\n_bbr_render_sysctl {mem_mb} 0\n")
+                self.assertNotIn("nf_conntrack_max", out_noct.stdout)
+
+        # 验证 _open_bbr 写入 sysctl.d 并回读校验真实生效
+        cc = self.root / "cc"
+        avail = self.root / "avail"
+        qdisc = self.root / "qdisc"
+        conf = self.root / "sysctl.d" / "99-sing-box.conf"
+        mem = self.root / "meminfo"
+        mem.write_text("MemTotal:       1048576 kB\n", encoding="utf-8")
+        avail.write_text("cubic reno bbr\n", encoding="utf-8")
+        cc.write_text("cubic\n", encoding="utf-8")
+        qdisc.write_text("pfifo_fast\n", encoding="utf-8")
+        apply_script = bbr_src + '''
+err() { printf 'ERR:%s\\n' "$*" >&2; exit 1; }
+warn() { printf 'WARN:%s\\n' "$*"; }
+_green() { printf '%s\\n' "$*"; }
+sysctl() {
+    if [[ $SIM_OK == 1 ]]; then
+        printf 'bbr\\n' >"$is_bbr_cc_path"
+        printf 'fq\\n' >"$is_bbr_qdisc_path"
+    fi
+    return 0
+}
+_open_bbr
+'''
+        fail_res = self.run_bash(
+            apply_script, SIM_OK="0", is_bbr_cc_path=cc, is_bbr_avail_path=avail,
+            is_bbr_qdisc_path=qdisc, is_bbr_sysctl_file=conf, is_bbr_meminfo_file=mem,
+        )
+        self.assertNotEqual(fail_res.returncode, 0)
+        self.assertIn("未生效", fail_res.stderr)
+
+        ok_res = self.run_bash(
+            apply_script, SIM_OK="1", is_bbr_cc_path=cc, is_bbr_avail_path=avail,
+            is_bbr_qdisc_path=qdisc, is_bbr_sysctl_file=conf, is_bbr_meminfo_file=mem,
+        )
+        self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+        self.assertTrue(conf.exists())
+        self.assertIn("net.core.rmem_max = 4194304", conf.read_text(encoding="utf-8"))
+
+    def test_systemd_units_quotas_and_openrc_rc_ulimit(self):
+        sd_src = (ROOT / "src/systemd.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
+        core_dir = self.root / "etc-sb"
+        core_dir.mkdir()
+        unit_dir = self.root / "units"
+        init_dir = self.root / "init.d"
+        sd_log = self.root / "sd.log"
+        mem_low = self.root / "mem-low"
+        mem_low.write_text("MemTotal:       524288 kB\n", encoding="utf-8")
+        nr_open = self.root / "nr_open"
+        nr_open.write_text("524288\n", encoding="utf-8")
+
+        base_vars = dict(
+            is_core="sing-box", is_core_name="sing-box", is_core_dir=core_dir,
+            is_core_bin="/etc/sing-box/bin/sing-box", is_config_json="/etc/sing-box/config.json",
+            is_conf_dir="/etc/sing-box/conf", is_caddy_bin="/usr/local/bin/caddy",
+            is_caddyfile="/etc/caddy/Caddyfile", is_audit_name="sing-box-audit",
+            is_audit_dir="/etc/sing-box/audit", is_audit_config="/etc/sing-box/audit/config.json",
+            is_audit_data_dir="/var/lib/sing-box-audit", is_audit_server="/etc/sing-box/sh/src/audit/server.py",
+            is_systemd_dir=unit_dir, is_openrc_dir=init_dir,
+        )
+        script = sd_src + '''
+ensure_audit_user() { return 0; }
+fix_audit_permissions() { :; }
+systemctl() {
+    if [[ $1 == --version ]]; then
+        printf 'systemd %s (252.1)\\n' "$FAKE_SD_VER"
+        return 0
+    fi
+    printf 'systemctl %s\\n' "$*" >>"$SD_LOG"
+}
+rc-update() { printf 'rc-update %s\\n' "$*" >>"$SD_LOG"; }
+install_service_systemd sing-box
+install_service_systemd caddy
+install_service_systemd sing-box-audit
+install_service_openrc sing-box
+install_service_openrc caddy
+install_service_openrc sing-box-audit
+'''
+        r_low = self.run_bash(
+            script, FAKE_SD_VER="252", SD_LOG=sd_log, is_meminfo_file=mem_low,
+            is_nr_open_file=nr_open, is_openrc_hard_limit="unlimited", **base_vars,
+        )
+        self.assertEqual(r_low.returncode, 0, r_low.stderr)
+        sb_unit = (unit_dir / "sing-box.service").read_text(encoding="utf-8")
+        self.assertIn("Wants=network-online.target", sb_unit)
+        self.assertIn("StartLimitIntervalSec=60", sb_unit.split("[Service]")[0])
+        self.assertIn("OOMScoreAdjust=-500", sb_unit)
+        self.assertIn("TasksMax=8192", sb_unit)
+        self.assertIn("TimeoutStopSec=10s", sb_unit)
+        self.assertIn("GOMEMLIMIT=256MiB", (core_dir / "env").read_text(encoding="utf-8"))
+
+        # 用户自定义 env 文件在重复安装时不得被覆盖
+        (core_dir / "env").write_text("GOMEMLIMIT=999MiB\n", encoding="utf-8")
+        caddy_unit = (unit_dir / "caddy.service").read_text(encoding="utf-8")
+        self.assertIn("Restart=on-failure", caddy_unit)
+        self.assertIn("Wants=network-online.target", caddy_unit)
+        self.assertNotIn("Requires=network-online.target", caddy_unit)
+        self.assertIn("NoNewPrivileges=true", caddy_unit)
+        self.assertIn("OOMScoreAdjust=-300", caddy_unit)
+
+        audit_unit = (unit_dir / "sing-box-audit.service").read_text(encoding="utf-8")
+        self.assertIn("CPUQuota=15%", audit_unit)
+        self.assertIn("MemoryHigh=128M", audit_unit)
+        self.assertIn("MemoryMax=256M", audit_unit)
+        self.assertIn("OOMScoreAdjust=500", audit_unit)
+        self.assertIn("IOSchedulingClass=idle", audit_unit)
+        self.assertIn("LimitNOFILE=4096", audit_unit)
+
+        sd_lines = sd_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(sd_lines[:2], ["systemctl daemon-reload", "systemctl enable sing-box"])
+
+        # OpenRC 钳制与 respawn 检查
+        sb_rc = (init_dir / "sing-box").read_text(encoding="utf-8")
+        self.assertIn('rc_ulimit="-n 524288"', sb_rc)
+        self.assertIn("respawn_delay=3", sb_rc)
+        self.assertIn("respawn_max=10", sb_rc)
+        self.assertIn("respawn_period=60", sb_rc)
+        self.assertIn("start_pre()", sb_rc)
+        self.assertIn('rc_ulimit="-n 4096"', (init_dir / "sing-box-audit").read_text(encoding="utf-8"))
+
+        # systemd 219 (CentOS 7) 将 StartLimitInterval 放 [Service] 且高配档配额提升
+        mem_high = self.root / "mem-high"
+        mem_high.write_text("MemTotal:       8388608 kB\n", encoding="utf-8")
+        r_219 = self.run_bash(
+            script, FAKE_SD_VER="219", SD_LOG=sd_log, is_meminfo_file=mem_high,
+            is_nr_open_file=(self.root / "missing-nr"), is_openrc_hard_limit="unlimited", **base_vars,
+        )
+        self.assertEqual(r_219.returncode, 0, r_219.stderr)
+        self.assertEqual((core_dir / "env").read_text(encoding="utf-8"), "GOMEMLIMIT=999MiB\n")
+        audit_219 = (unit_dir / "sing-box-audit.service").read_text(encoding="utf-8")
+        self.assertIn("StartLimitInterval=60", audit_219.split("[Service]")[1])
+        self.assertIn("CPUQuota=30%", audit_219)
+        self.assertIn("MemoryHigh=320M", audit_219)
+        self.assertIn("MemoryMax=512M", audit_219)
+        self.assertIn('rc_ulimit="-n 131072"', (init_dir / "sing-box").read_text(encoding="utf-8"))
+
+    def test_log_set_rejects_regex_wildcard_without_jq(self):
+        log_src = (ROOT / "src/log.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
+        res = self.run_bash(log_src + '\nerr() { printf "%s\\n" "$*" >&2; return 1; }\nlog_set ".*"\n')
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("无法识别", res.stderr)
+
+    def test_audit_run_python_syncs_permissions_even_on_failure(self):
+        sync_log = self.root / "sync.log"
+        script = functions("src/audit.sh", "_audit_run_python") + '''
+is_audit_name=sing-box-audit
+is_audit_server=/fake/server.py
+is_systemd=
+audit_sync_permissions() { printf 'synced\\n' >>"$SYNC_LOG"; }
+python3() { return "$PY_RC"; }
+_audit_run_python --config /fake/config.json --purge 30
+'''
+        fail_res = self.run_bash(script, SYNC_LOG=sync_log, PY_RC="1")
+        self.assertNotEqual(fail_res.returncode, 0)
+        self.assertEqual(sync_log.read_text(encoding="utf-8").splitlines(), ["synced"])
+
+        ok_res = self.run_bash(script, SYNC_LOG=sync_log, PY_RC="0")
+        self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+        self.assertEqual(sync_log.read_text(encoding="utf-8").splitlines(), ["synced", "synced"])
 
 
 if __name__ == "__main__":

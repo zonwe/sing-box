@@ -120,7 +120,11 @@ audit_service_is_ready() {
         elif [[ $is_openrc ]]; then
             rc-service "$is_audit_name" status &>/dev/null || continue
         fi
-        _wget --no-proxy -qO- -t 1 -T 2 "http://$health_host:$port/api/health" 2>/dev/null | jq -e '.ok == true' &>/dev/null && return 0
+        (
+            # 清除代理环境变量而非依赖 --no-proxy, 兼容 Alpine BusyBox wget 并防令牌外泄.
+            unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+            _wget -qO- -t 1 -T 2 "http://$health_host:$port/api/health" 2>/dev/null
+        ) | jq -e '.ok == true' &>/dev/null && return 0
     done
     return 1
 }
@@ -139,6 +143,80 @@ audit_sync_permissions() {
     if [[ -d $is_audit_data_dir ]]; then
         chown -R "$audit_user:$audit_user" "$is_audit_data_dir" 2>/dev/null
         chmod 750 "$is_audit_data_dir" 2>/dev/null
+    fi
+}
+
+# systemd 下优先以低权限审计用户执行 --check/--purge, 并用 trap 兜底修复 WAL/SHM 属主.
+_audit_run_python() {
+    local audit_user=${is_audit_user:-$is_audit_name}
+    (
+        trap 'audit_sync_permissions' EXIT
+        if [[ $is_systemd && $EUID == 0 && $audit_user ]] && id -u "$audit_user" &>/dev/null; then
+            if type -P runuser &>/dev/null; then
+                runuser -u "$audit_user" -- python3 "$is_audit_server" "$@"
+                exit $?
+            elif type -P su &>/dev/null; then
+                local cmd_str
+                printf -v cmd_str '%q ' python3 "$is_audit_server" "$@"
+                su -s /bin/sh "$audit_user" -c "$cmd_str"
+                exit $?
+            fi
+        fi
+        python3 "$is_audit_server" "$@"
+    )
+}
+
+# 按主机内存与 CPU 分层计算审计采集与 SQLite 内存参数 (与 server.py 字段完全一致).
+audit_detect_profile() {
+    local meminfo=${is_audit_meminfo_file:-/proc/meminfo}
+    local cpuinfo=${is_audit_cpuinfo_file:-/proc/cpuinfo}
+    local mem_kb= mem_mb= cpus=
+    if [[ -r $meminfo ]]; then
+        mem_kb=$(awk '/^MemTotal:[[:space:]]+[0-9]+/ {print $2; exit}' "$meminfo" 2>/dev/null)
+        [[ $mem_kb =~ ^[0-9]+$ ]] && mem_mb=$((mem_kb / 1024))
+    fi
+    # 读取 /proc/meminfo 失败时回退中配档.
+    if [[ ! $mem_mb ]]; then
+        audit_poll_interval=3
+        audit_flush_interval=5
+        audit_sqlite_mmap_mb=128
+        audit_sqlite_cache_mb=16
+        audit_sqlite_reader_cache_mb=8
+        audit_sqlite_read_slots=6
+        audit_sqlite_temp_store=memory
+        return 0
+    fi
+    if type -P nproc &>/dev/null; then
+        cpus=$(nproc 2>/dev/null)
+    fi
+    if [[ ! $cpus =~ ^[0-9]+$ ]] && [[ -r $cpuinfo ]]; then
+        cpus=$(grep -c '^processor[[:space:]]*:' "$cpuinfo" 2>/dev/null)
+    fi
+    [[ $cpus =~ ^[0-9]+$ && $cpus -ge 1 ]] || cpus=2
+    if ((mem_mb <= 1024 || cpus <= 1)); then
+        audit_poll_interval=5
+        audit_flush_interval=10
+        audit_sqlite_mmap_mb=64
+        audit_sqlite_cache_mb=8
+        audit_sqlite_reader_cache_mb=4
+        audit_sqlite_read_slots=4
+        audit_sqlite_temp_store=file
+    elif ((mem_mb <= 4096)); then
+        audit_poll_interval=3
+        audit_flush_interval=5
+        audit_sqlite_mmap_mb=128
+        audit_sqlite_cache_mb=16
+        audit_sqlite_reader_cache_mb=8
+        audit_sqlite_read_slots=6
+        audit_sqlite_temp_store=memory
+    else
+        audit_poll_interval=2
+        audit_flush_interval=5
+        audit_sqlite_mmap_mb=256
+        audit_sqlite_cache_mb=32
+        audit_sqlite_reader_cache_mb=16
+        audit_sqlite_read_slots=6
+        audit_sqlite_temp_store=memory
     fi
 }
 
@@ -164,7 +242,7 @@ audit_enable() {
     local listen=${requested_listen:-127.0.0.1}
     local port=${requested_port:-9091}
     local controller controller_secret collector_url web_token managed_clash_api=false
-    local config_tmp config_backup config_changed core_backup core_changed current_listen current_port
+    local config_tmp config_backup config_changed core_backup core_changed current_listen current_port cfg_dir core_dir
 
     if [[ -f $is_audit_config ]]; then
         current_listen=$(audit_config_get '.listen')
@@ -184,18 +262,23 @@ audit_enable() {
             if [[ $port != "$current_port" && $(is_test port_used "$port") ]]; then
                 err "前端端口 ($port) 已被占用, 请指定其他端口: $is_core audit enable $listen <port>"
             fi
-            config_backup=$(mktemp)
-            config_tmp=$(mktemp)
+            cfg_dir=$(dirname -- "$is_audit_config")
+            config_backup=$(mktemp "$cfg_dir/.config.bak.XXXXXX") || err "无法创建配置备份文件."
+            config_tmp=$(mktemp "$cfg_dir/.config.tmp.XXXXXX") || {
+                rm -f "$config_backup"
+                err "无法创建临时配置文件."
+            }
+            chmod 600 "$config_backup" "$config_tmp"
             cp -f "$is_audit_config" "$config_backup"
             if ! jq --arg listen "$listen" --argjson port "$port" \
                 '.listen = $listen | .port = $port' "$is_audit_config" >"$config_tmp"; then
                 rm -f "$config_tmp" "$config_backup"
                 err "更新审计监听配置失败."
             fi
+            chmod 600 "$config_tmp"
             mv -f "$config_tmp" "$is_audit_config"
-            chmod 600 "$is_audit_config"
             audit_sync_permissions
-            if ! python3 "$is_audit_server" --config "$is_audit_config" --check &>/dev/null; then
+            if ! _audit_run_python --config "$is_audit_config" --check &>/dev/null; then
                 mv -f "$config_backup" "$is_audit_config"
                 audit_sync_permissions
                 err "新配置验证失败, 已恢复原配置."
@@ -245,9 +328,15 @@ audit_enable() {
         fi
         controller_secret=$(audit_random_token)
         [[ $controller_secret ]] || err "生成 sing-box API 令牌失败."
-        core_backup=$(mktemp)
+        core_dir=$(dirname -- "$is_config_json")
+        core_backup=$(mktemp "$core_dir/.config.bak.XXXXXX") || err "无法备份 sing-box 配置."
+        chmod 600 "$core_backup"
         cp -f "$is_config_json" "$core_backup"
-        config_tmp=$(mktemp)
+        config_tmp=$(mktemp "$core_dir/.config.tmp.XXXXXX") || {
+            rm -f "$core_backup"
+            err "无法创建临时配置文件."
+        }
+        chmod 600 "$config_tmp"
         jq --arg controller "$controller" --arg secret "$controller_secret" '
             .experimental = (.experimental // {}) |
             .experimental.clash_api = ((.experimental.clash_api // {}) + {
@@ -263,7 +352,6 @@ audit_enable() {
             mv -f "$core_backup" "$is_config_json"
             err "sing-box 不接受 Clash API 配置; 当前核心可能未包含 with_clash_api 支持."
         fi
-        rm -f "$core_backup"
         managed_clash_api=true
         core_changed=1
     elif [[ $controller == 0.0.0.0:* && ! $controller_secret ]]; then
@@ -273,9 +361,15 @@ audit_enable() {
     collector_url=$(audit_controller_url "$controller")
     web_token=$(audit_random_token)
     [[ $web_token ]] || err "生成前端访问令牌失败."
+    audit_detect_profile
     mkdir -p "$is_audit_dir" "$is_audit_data_dir"
     chmod 750 "$is_audit_dir" "$is_audit_data_dir"
-    config_tmp=$(mktemp)
+    cfg_dir=$(dirname -- "$is_audit_config")
+    config_tmp=$(mktemp "$cfg_dir/.config.tmp.XXXXXX") || {
+        [[ $core_backup && -f $core_backup ]] && mv -f "$core_backup" "$is_config_json"
+        err "无法创建审计临时配置文件."
+    }
+    chmod 600 "$config_tmp"
     jq -n \
         --arg listen "$listen" \
         --argjson port "$port" \
@@ -286,6 +380,13 @@ audit_enable() {
         --arg web_token "$web_token" \
         --arg managed_controller "$controller" \
         --argjson managed_clash_api "$managed_clash_api" \
+        --argjson poll_interval "$audit_poll_interval" \
+        --argjson flush_interval "$audit_flush_interval" \
+        --argjson sqlite_mmap_mb "$audit_sqlite_mmap_mb" \
+        --argjson sqlite_cache_mb "$audit_sqlite_cache_mb" \
+        --argjson sqlite_reader_cache_mb "$audit_sqlite_reader_cache_mb" \
+        --argjson sqlite_read_slots "$audit_sqlite_read_slots" \
+        --arg sqlite_temp_store "$audit_sqlite_temp_store" \
         '{
             version: 1,
             listen: $listen,
@@ -295,21 +396,31 @@ audit_enable() {
             collector_url: $collector_url,
             collector_secret: $collector_secret,
             web_token: $web_token,
-            poll_interval: 1,
+            poll_interval: $poll_interval,
+            flush_interval: $flush_interval,
             idle_interval: 5,
             refresh_interval: 15,
             cache_seconds: 3,
             retention_days: 90,
+            sqlite_mmap_mb: $sqlite_mmap_mb,
+            sqlite_cache_mb: $sqlite_cache_mb,
+            sqlite_reader_cache_mb: $sqlite_reader_cache_mb,
+            sqlite_read_slots: $sqlite_read_slots,
+            sqlite_temp_store: $sqlite_temp_store,
             managed_clash_api: $managed_clash_api,
             managed_controller: $managed_controller
         }' >"$config_tmp" || {
         rm -f "$config_tmp"
+        [[ $core_backup && -f $core_backup ]] && mv -f "$core_backup" "$is_config_json"
         err "生成审计配置失败."
     }
     mv -f "$config_tmp" "$is_audit_config"
     chmod 600 "$is_audit_config"
+    audit_sync_permissions
 
-    if ! python3 "$is_audit_server" --config "$is_audit_config" --check &>/dev/null; then
+    if ! _audit_run_python --config "$is_audit_config" --check &>/dev/null; then
+        rm -f "$is_audit_config"
+        [[ $core_backup && -f $core_backup ]] && mv -f "$core_backup" "$is_config_json"
         err "审计服务配置验证失败."
     fi
 
@@ -318,7 +429,18 @@ audit_enable() {
     audit_sync_permissions
     [[ $core_changed ]] && manage restart &>/dev/null
     audit_service_action restart quiet || audit_service_action start quiet
-    audit_service_is_ready "$listen" "$port" || err "审计服务启动失败, 请运行: $is_core audit status"
+    if ! audit_service_is_ready "$listen" "$port"; then
+        # 回滚删除配置前先停止并禁用刚拉起的审计服务 (兼容 systemd/OpenRC), 避免残留进程持续报错.
+        audit_service_action stop quiet
+        audit_service_action disable quiet
+        [[ $core_backup && -f $core_backup ]] && {
+            mv -f "$core_backup" "$is_config_json"
+            manage restart &>/dev/null
+        }
+        rm -f "$is_audit_config"
+        err "审计服务启动失败, 请运行: $is_core audit status"
+    fi
+    rm -f "$core_backup"
     _green "\n流量审计已启用."
     audit_url
     msg "访问令牌: $(_yellow "$web_token")"
@@ -363,9 +485,15 @@ audit_status() {
     else
         service_status=$(_red_bg stopped)
     fi
-    health=$(_wget -qO- -T 5 "http://$health_host:$port/api/health" 2>/dev/null)
+    health=$(
+        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+        _wget -qO- -T 5 "http://$health_host:$port/api/health" 2>/dev/null
+    )
     token=$(audit_config_get '.web_token')
-    summary=$(_wget -qO- -T 5 --header="Authorization: Bearer $token" "http://$health_host:$port/api/summary?range=24h" 2>/dev/null)
+    summary=$(
+        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+        _wget -qO- -T 5 --header="Authorization: Bearer $token" "http://$health_host:$port/api/summary?range=24h" 2>/dev/null
+    )
     msg "\n流量审计: $service_status"
     msg "监听地址: $listen:$port"
     msg "数据保留: $(audit_config_get '.retention_days') 天"
@@ -391,7 +519,7 @@ audit_status() {
 audit_set() {
     audit_require_root
     [[ -f $is_audit_config ]] || err "流量审计尚未启用."
-    local option=$1 value=$2 config_tmp config_backup current_port jq_ok=0
+    local option=$1 value=$2 config_tmp config_backup current_listen current_port new_listen new_port cfg_dir jq_ok=0
     [[ $option && $value ]] || err "正确使用: $is_core audit set <listen|port|retention|interval|idle|refresh|token> <value>"
     # 先完成所有参数校验再创建临时文件, 避免校验失败时在 /tmp 残留临时文件.
     case $option in
@@ -425,11 +553,19 @@ audit_set() {
         err "无法识别配置项 ($option)."
         ;;
     esac
-    config_tmp=$(mktemp) || err "无法创建临时配置文件."
-    config_backup=$(mktemp) || {
+    current_listen=$(jq -r '.listen // "127.0.0.1"' "$is_audit_config" 2>/dev/null)
+    [[ $current_port ]] || current_port=$(jq -r '.port // 9091' "$is_audit_config" 2>/dev/null)
+    new_listen=$current_listen
+    new_port=$current_port
+    [[ $option == listen ]] && new_listen=$value
+    [[ $option == port ]] && new_port=$value
+    cfg_dir=$(dirname -- "$is_audit_config")
+    config_tmp=$(mktemp "$cfg_dir/.config.tmp.XXXXXX") || err "无法创建临时配置文件."
+    config_backup=$(mktemp "$cfg_dir/.config.bak.XXXXXX") || {
         rm -f "$config_tmp"
         err "无法创建配置备份文件."
     }
+    chmod 600 "$config_tmp" "$config_backup"
     if ! cp -f "$is_audit_config" "$config_backup"; then
         rm -f "$config_tmp" "$config_backup"
         err "备份审计配置失败."
@@ -461,15 +597,15 @@ audit_set() {
         rm -f "$config_tmp" "$config_backup"
         err "写入审计配置失败."
     fi
+    chmod 600 "$config_tmp"
     mv -f "$config_tmp" "$is_audit_config"
-    chmod 600 "$is_audit_config"
     audit_sync_permissions
-    if ! python3 "$is_audit_server" --config "$is_audit_config" --check &>/dev/null; then
+    if ! _audit_run_python --config "$is_audit_config" --check &>/dev/null; then
         mv -f "$config_backup" "$is_audit_config"
         audit_sync_permissions
         err "新配置验证失败."
     fi
-    if ! audit_service_action restart quiet; then
+    if ! audit_service_action restart quiet || ! audit_service_is_ready "$new_listen" "$new_port"; then
         mv -f "$config_backup" "$is_audit_config"
         audit_sync_permissions
         audit_service_action restart quiet
@@ -506,7 +642,10 @@ audit_export() {
     url="http://$listen:$port/api/$endpoint?format=$format&range=$range"
     [[ ! -d $output ]] || { err "导出路径不能是目录: $output"; return 1; }
     output_tmp=$(mktemp "${output}.tmp.XXXXXX") || { err "无法创建导出临时文件."; return 1; }
-    if ! _wget -q --header="Authorization: Bearer $token" -O "$output_tmp" "$url"; then
+    if ! (
+        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+        _wget -q -T 120 --header="Authorization: Bearer $token" -O "$output_tmp" "$url"
+    ); then
         rm -f -- "$output_tmp"
         err "导出失败, 请确认审计服务正在运行."
         return 1
@@ -524,8 +663,7 @@ audit_purge() {
     [[ -f $is_audit_config ]] || err "流量审计尚未启用."
     local days=$1
     [[ $days =~ ^[0-9]+$ && $days -ge 1 && $days -le 3650 ]] || err "请指定 1 到 3650 天: $is_core audit purge <days>"
-    python3 "$is_audit_server" --config "$is_audit_config" --purge "$days" || err "清理审计数据失败."
-    audit_sync_permissions
+    _audit_run_python --config "$is_audit_config" --purge "$days" || err "清理审计数据失败."
     _green "\n已删除 $days 天以前的审计数据.\n"
 }
 
@@ -568,15 +706,21 @@ audit_uninstall() {
     managed_secret=$(audit_config_get '.collector_secret')
     audit_remove_service
     if [[ $managed == true && -f $is_config_json ]]; then
-        config_tmp=$(mktemp)
-        jq --arg controller "$controller" --arg secret "$managed_secret" '
-            if .experimental.clash_api.external_controller == $controller and
-               .experimental.clash_api.secret == $secret then
-                del(.experimental.clash_api.external_controller, .experimental.clash_api.secret) |
-                if .experimental.clash_api == {} then del(.experimental.clash_api) else . end |
-                if .experimental == {} then del(.experimental) else . end
-            else . end
-        ' "$is_config_json" >"$config_tmp" && mv -f "$config_tmp" "$is_config_json"
+        config_tmp=$(mktemp "$(dirname -- "$is_config_json")/.config.tmp.XXXXXX") && {
+            chmod 600 "$config_tmp"
+            if jq --arg controller "$controller" --arg secret "$managed_secret" '
+                if .experimental.clash_api.external_controller == $controller and
+                   .experimental.clash_api.secret == $secret then
+                    del(.experimental.clash_api.external_controller, .experimental.clash_api.secret) |
+                    if .experimental.clash_api == {} then del(.experimental.clash_api) else . end |
+                    if .experimental == {} then del(.experimental) else . end
+                else . end
+            ' "$is_config_json" >"$config_tmp"; then
+                mv -f "$config_tmp" "$is_config_json"
+            else
+                rm -f "$config_tmp"
+            fi
+        }
         [[ ! $parent_uninstall ]] && manage restart &>/dev/null
     fi
     rm -rf "$is_audit_dir" "$is_audit_data_dir"
