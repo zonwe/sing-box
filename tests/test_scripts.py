@@ -20,6 +20,13 @@ BASH = os.environ.get("TEST_BASH") or (
 JQ = os.environ.get("TEST_JQ") or shutil.which("jq")
 
 
+def _to_bash_path(path):
+    value = str(path)
+    if os.name == "nt" and re.match(r"^[A-Za-z]:[/\\]", value):
+        return "/" + value[0].lower() + value[2:].replace("\\", "/")
+    return value
+
+
 def functions(path, *names):
     # LF 是 Bash 实际运行的内容; Windows 工作区可能是 CRLF 检出, 抽取前先归一化.
     source = (ROOT / path).read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -34,7 +41,6 @@ class ScriptTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="sing-box-test-")
         self.root = Path(self.temp.name).resolve()
-        self.assertEqual(self.root.parent, Path(tempfile.gettempdir()).resolve())
         self.conf = self.root / "conf"
         self.conf.mkdir()
         self.original = '{"inbounds":[{"tag":"old"}]}\n'
@@ -58,8 +64,7 @@ class ScriptTests(unittest.TestCase):
             # GNU tar interprets C:/... as a remote archive; use Git Bash paths.
             for key, value in env.items():
                 if key in variables or key.startswith("is_"):
-                    if re.match(r"^[A-Za-z]:[/\\]", value):
-                        env[key] = "/" + value[0].lower() + value[2:].replace("\\", "/")
+                    env[key] = _to_bash_path(value)
         prelude = '''
 err() { printf '%s\n' "$*" >&2; return 1; }
 msg() { :; }
@@ -118,6 +123,7 @@ create server Trojan
 
     def test_bulk_repair_validates_each_candidate_and_checks_all_before_restart(self):
         script = functions("src/core.sh", "write_config", "main") + '''
+_cli_lock() { :; }
 fake_core() {
     local file
     if [[ $# == 3 ]]; then
@@ -158,7 +164,7 @@ exit "$result"
 
     def test_export_failure_preserves_report_and_success_replaces_it(self):
         output = self.root / "report with spaces.json"
-        script = functions("src/audit.sh", "audit_export") + '''
+        script = functions("src/audit.sh", "_audit_local_wget", "audit_export") + '''
 audit_config_get() { printf 'synthetic\n'; }
 _wget() {
     while [[ $# -gt 0 ]]; do
@@ -198,7 +204,7 @@ audit_export json 7d "$OUTPUT"
             "poll_interval": 1,
             "retention_days": 90,
         }
-        script = functions("src/audit.sh", "audit_set", "_audit_run_python") + '''
+        script = functions("src/audit.sh", "audit_set", "_audit_update_config", "_audit_run_python") + '''
 err() { printf '%s\\n' "$*" >&2; exit 1; }
 audit_require_root() { :; }
 audit_service_action() { return 0; }
@@ -239,7 +245,7 @@ audit_set "$OPTION" "$VALUE"
             "poll_interval": 1, "retention_days": 90,
         }
         (self.root / "config.json").write_text(json.dumps(config), encoding="utf-8")
-        script = functions("src/audit.sh", "audit_validate_listen", "audit_validate_port", "audit_set", "_audit_run_python") + '''
+        script = functions("src/audit.sh", "audit_validate_listen", "audit_validate_port", "audit_set", "_audit_update_config", "_audit_run_python") + '''
 err() { printf '%s\\n' "$*" >&2; exit 1; }
 audit_require_root() { :; }
 audit_service_action() { return 0; }
@@ -255,7 +261,7 @@ audit_set "$OPTION" "$VALUE"
                 self.assertEqual(list(tmp_dir.iterdir()), [])
 
     def test_audit_service_is_ready_checks_service_and_health(self):
-        script = functions("src/audit.sh", "audit_service_is_ready") + '''
+        script = functions("src/audit.sh", "_audit_local_wget", "audit_service_is_ready") + '''
 sleep() { :; }
 systemctl() { [[ $SVC_ACTIVE == 1 ]]; }
 _wget() {
@@ -417,7 +423,7 @@ download sh v1.18
             "sqlite_temp_store": "file",
             "retention_days": 90,
         }
-        script = functions("src/audit.sh", "audit_validate_port", "audit_config_get", "audit_set", "_audit_run_python") + '''
+        script = functions("src/audit.sh", "audit_validate_port", "audit_config_get", "audit_set", "_audit_update_config", "_audit_run_python") + '''
 err() { printf '%s\\n' "$*" >&2; exit 1; }
 audit_require_root() { :; }
 audit_service_action() { printf 'action=%s\\n' "$1" >>"$RESTART_LOG"; return 0; }
@@ -445,8 +451,32 @@ audit_set "$OPTION" "$VALUE"
         self.assertIn("ready=127.0.0.1:9099", log_text)
         self.assertEqual(log_text.count("action=restart"), 2)
 
+    def test_audit_set_strips_leading_zeros_before_jq_argjson(self):
+        config = {
+            "listen": "127.0.0.1", "port": 9091,
+            "database": (self.root / "audit.db").as_posix(),
+            "config_dir": self.conf.as_posix(),
+            "collector_url": "http://127.0.0.1:9090",
+            "web_token": "0123456789abcdef0123456789abcdef",
+            "poll_interval": 1, "retention_days": 90,
+        }
+        (self.root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        script = functions("src/audit.sh", "audit_set", "_audit_update_config", "_audit_run_python") + '''
+err() { printf '%s\\n' "$*" >&2; exit 1; }
+audit_require_root() { :; }
+audit_service_action() { return 0; }
+audit_service_is_ready() { return 0; }
+audit_sync_permissions() { :; }
+python3() { return 0; }
+audit_set interval 08
+'''
+        res = self.run_shell(script)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        saved = json.loads((self.root / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["poll_interval"], 8)
+
     def test_audit_local_wget_unsets_proxy_without_busybox_flag(self):
-        script = functions("src/audit.sh", "audit_service_is_ready", "audit_export") + '''
+        script = functions("src/audit.sh", "_audit_local_wget", "audit_service_is_ready", "audit_export") + '''
 sleep() { :; }
 systemctl() { return 0; }
 audit_config_get() {
@@ -597,7 +627,7 @@ in_conf "$SRC_FILE"
 
 
 ACL_FUNCTIONS = (
-    "acl_addr_family", "acl_trim", "acl_validate_cidr", "acl_state_load",
+    "_acl_addr_family_into", "acl_addr_family", "acl_trim", "acl_validate_cidr", "acl_state_load",
     "_acl_state_save_locked", "acl_state_save", "acl_nft_usable", "acl_iptables_bin",
     "acl_ipv6_usable", "acl_ipset_usable", "acl_backend_detect", "acl_frontend_detect",
     "acl_check_conflicts", "acl_collect_caddy_site_ports", "acl_collect_ports",
@@ -605,7 +635,7 @@ ACL_FUNCTIONS = (
     "acl_render_nft", "acl_render_ipset", "acl_render_iptables", "acl_write_rules",
     "acl_nft_apply", "acl_nft_remove", "acl_iptables_chain_ok", "acl_iptables_apply",
     "acl_iptables_jump_indices", "acl_iptables_jump", "acl_iptables_remove",
-    "acl_apply_locked", "acl_apply", "_acl_remove_locked", "acl_remove", "acl_require_root",
+    "_acl_apply_loaded", "acl_apply_locked", "acl_apply", "_acl_remove_locked", "acl_remove", "acl_require_root",
 )
 ACL_GLOBALS = re.search(  # 模块顶部的变量定义, 抽取函数时需要一并注入
     r"(?ms)^acl_table=.*?(?=^acl_state_load\(\) \{)",
@@ -657,8 +687,8 @@ class AclTests(unittest.TestCase):
         if os.name == "nt":
             for key in ("is_core_dir", "is_conf_dir", "acl_state_dir", "acl_state", "acl_rules",
                         "CMD_LOG", "is_sh_dir", "SH_DIR", "is_caddy_conf", "is_caddy_dir", "is_caddyfile"):
-                if key in env and re.match(r"^[A-Za-z]:[/\\]", env[key]):
-                    env[key] = "/" + env[key][0].lower() + env[key][2:].replace("\\", "/")
+                if key in env:
+                    env[key] = _to_bash_path(env[key])
         prelude = '''
 err() { printf '%s\n' "$*" >&2; exit 1; }
 msg() { printf '%s\n' "$*"; }
@@ -853,6 +883,7 @@ printf 'RULES_FILE=%s\n' "$(wc -l <"$acl_rules")"
             "is_sh_dir": (self.root / "sh").as_posix(),
         }
         stub = '''
+_cli_lock() { :; }
 _acl_main() { printf 'routed=%s\\n' "$*"; }
 load() { :; }
 '''
@@ -997,18 +1028,12 @@ class BashOnlyScriptTests(unittest.TestCase):
         self.temp.cleanup()
 
     def _to_bash_path(self, path):
-        value = Path(path).as_posix()
-        if os.name == "nt" and re.match(r"^[A-Za-z]:[/\\]", value):
-            return "/" + value[0].lower() + value[2:].replace("\\", "/")
-        return value
+        return _to_bash_path(Path(path).as_posix())
 
     def run_bash(self, script, **variables):
         env = os.environ.copy()
         for key, value in variables.items():
-            text = str(value)
-            if os.name == "nt" and re.match(r"^[A-Za-z]:[/\\]", text):
-                text = "/" + text[0].lower() + text[2:].replace("\\", "/")
-            env[key] = text
+            env[key] = _to_bash_path(value)
         return subprocess.run(
             [BASH, "--noprofile", "--norc"], input=script,
             text=True, encoding="utf-8", capture_output=True, env=env, timeout=20,
@@ -1052,7 +1077,7 @@ class BashOnlyScriptTests(unittest.TestCase):
             "08.1.1.1", "192.168.08.1", "1.2.3.256", "1.2.3.4/33",
             "::::", "1::2::3", "1:2:3", "12345::1", ":1:2", "1:2:", "2001:db8::/129",
         ]
-        body = functions("src/acl.sh", "acl_addr_family") + "\n" + "\n".join(
+        body = functions("src/acl.sh", "_acl_addr_family_into", "acl_addr_family") + "\n" + "\n".join(
             f'printf "%s=%s\\n" {shlex.quote(v)} "$(acl_addr_family {shlex.quote(v)})"'
             for v in list(valid) + invalid
         )
@@ -1067,7 +1092,7 @@ class BashOnlyScriptTests(unittest.TestCase):
     def test_acl_iptables_16_plus_ports_chunking_and_ipset_render(self):
         body = (
             ACL_GLOBALS + "\n"
-            + functions("src/acl.sh", "acl_addr_family", "acl_join_ports", "acl_port_chunks",
+            + functions("src/acl.sh", "_acl_addr_family_into", "acl_addr_family", "acl_join_ports", "acl_port_chunks",
                         "acl_render_iptables", "acl_render_ipset")
             + '''
 acl_ports=($(seq 8001 8018))
@@ -1396,6 +1421,218 @@ _audit_run_python --config /fake/config.json --purge 30
         ok_res = self.run_bash(script, SYNC_LOG=sync_log, PY_RC="0")
         self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
         self.assertEqual(sync_log.read_text(encoding="utf-8").splitlines(), ["synced", "synced"])
+
+    def test_update_service_restart_waits_for_slow_audit_and_fails_fast_on_inactive(self):
+        for module in ("src/download.sh", "install.sh"):
+            with self.subTest(module=module):
+                case = self.root / ("restart-" + module.replace("/", "-"))
+                case.mkdir()
+                attempts_file = case / "attempts"
+                wget_log = case / "wget.log"
+                base = functions(module, "update_service_restart") + '''
+is_systemd=1
+is_audit_name=sing-box-audit
+is_audit_config=/fake/audit.json
+systemctl() { return 0; }
+sleep() { :; }
+jq() {
+    case "$*" in
+    *".listen"*) printf '%s\\n' "$MOCK_LISTEN" ;;
+    *".port"*) printf '%s\\n' "$MOCK_PORT" ;;
+    *".ok == true"*) grep -q '"ok"[[:space:]]*:[[:space:]]*true' ;;
+    *) return 1 ;;
+    esac
+}
+update_service_running() {
+    local count=0
+    [[ -f $ATTEMPTS_FILE ]] && count=$(cat "$ATTEMPTS_FILE")
+    count=$((count + 1))
+    printf '%s' "$count" >"$ATTEMPTS_FILE"
+    [[ $RUNNING == 1 ]]
+}
+_wget() {
+    printf 'proxy=%s args=%s\\n' "${http_proxy:-}" "$*" >>"$WGET_LOG"
+    local count
+    count=$(cat "$ATTEMPTS_FILE")
+    if ((count >= READY_AT)); then
+        printf '{"ok":true}\\n'
+    fi
+}
+export http_proxy=http://127.0.0.1:7890
+update_service_restart sing-box-audit
+'''
+                slow_ok = self.run_bash(
+                    base,
+                    ATTEMPTS_FILE=attempts_file,
+                    WGET_LOG=wget_log,
+                    MOCK_LISTEN="0.0.0.0",
+                    MOCK_PORT="9091",
+                    RUNNING="1",
+                    READY_AT="8",
+                )
+                self.assertEqual(slow_ok.returncode, 0, slow_ok.stderr)
+                self.assertEqual(attempts_file.read_text(encoding="utf-8"), "8")
+                wget_lines = wget_log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(wget_lines), 8)
+                self.assertIn("proxy= args=", wget_lines[0])
+                self.assertIn("http://127.0.0.1:9091/api/health", wget_lines[0])
+                self.assertNotIn("--no-proxy", wget_lines[0])
+
+                attempts_file.unlink()
+                wget_log.unlink()
+                crashed = self.run_bash(
+                    base,
+                    ATTEMPTS_FILE=attempts_file,
+                    WGET_LOG=wget_log,
+                    MOCK_LISTEN="127.0.0.1",
+                    MOCK_PORT="9091",
+                    RUNNING="0",
+                    READY_AT="99",
+                )
+                self.assertNotEqual(crashed.returncode, 0)
+                self.assertEqual(attempts_file.read_text(encoding="utf-8"), "5")
+                self.assertFalse(wget_log.exists())
+
+                attempts_file.unlink()
+                bad_cfg = self.run_bash(
+                    base,
+                    ATTEMPTS_FILE=attempts_file,
+                    WGET_LOG=wget_log,
+                    MOCK_LISTEN="",
+                    MOCK_PORT="",
+                    RUNNING="1",
+                    READY_AT="1",
+                )
+                self.assertNotEqual(bad_cfg.returncode, 0)
+                self.assertFalse(attempts_file.exists())
+
+    def test_audit_service_is_ready_waits_beyond_5s_and_fails_fast_on_inactive(self):
+        attempts_file = self.root / "ready-attempts"
+        wget_log = self.root / "ready-wget.log"
+        script = functions("src/audit.sh", "_audit_local_wget", "audit_service_is_ready") + '''
+is_systemd=1
+is_audit_name=sing-box-audit
+sleep() { :; }
+systemctl() {
+    local count=0
+    [[ -f $ATTEMPTS_FILE ]] && count=$(cat "$ATTEMPTS_FILE")
+    count=$((count + 1))
+    printf '%s' "$count" >"$ATTEMPTS_FILE"
+    [[ $SVC_ACTIVE == 1 ]]
+}
+jq() {
+    grep -q '"ok"[[:space:]]*:[[:space:]]*true'
+}
+_wget() {
+    printf '%s\\n' "$*" >>"$WGET_LOG"
+    local count
+    count=$(cat "$ATTEMPTS_FILE")
+    if ((count >= READY_AT)); then
+        printf '{"ok":true}\\n'
+    fi
+}
+audit_service_is_ready 0.0.0.0 9091
+'''
+        slow_ok = self.run_bash(
+            script,
+            ATTEMPTS_FILE=attempts_file,
+            WGET_LOG=wget_log,
+            SVC_ACTIVE="1",
+            READY_AT="8",
+        )
+        self.assertEqual(slow_ok.returncode, 0, slow_ok.stderr)
+        self.assertEqual(attempts_file.read_text(encoding="utf-8"), "8")
+        self.assertIn("http://127.0.0.1:9091/api/health", wget_log.read_text(encoding="utf-8"))
+
+        attempts_file.unlink()
+        wget_log.unlink()
+        inactive = self.run_bash(
+            script,
+            ATTEMPTS_FILE=attempts_file,
+            WGET_LOG=wget_log,
+            SVC_ACTIVE="0",
+            READY_AT="99",
+        )
+        self.assertNotEqual(inactive.returncode, 0)
+        self.assertEqual(attempts_file.read_text(encoding="utf-8"), "5")
+        self.assertFalse(wget_log.exists())
+
+    def test_core_shuf_fallback_handles_compact_flags_and_full_port_range(self):
+        source = (ROOT / "src/core.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
+        block = re.search(r"(?ms)^if ! type -P shuf &>/dev/null; then\n.*?^fi", source).group()
+        shuf_fn = re.search(r"(?ms)^    shuf\(\) \{\n.*?^    \}", block).group()
+        script = shuf_fn + '''
+for _ in $(seq 1 30); do
+    v=$(shuf -i 4-6 -n1)
+    [[ $v =~ ^[0-9]+$ && $v -ge 4 && $v -le 6 ]] || { echo "BAD_SMALL=$v"; exit 1; }
+    p=$(shuf -i 445-65535 -n1)
+    [[ $p =~ ^[0-9]+$ && $p -ge 445 && $p -le 65535 ]] || { echo "BAD_PORT=$p"; exit 1; }
+    z=$(shuf -i 0-5 -n1)
+    [[ $z =~ ^[0-9]+$ && $z -ge 0 && $z -le 5 ]] || { echo "BAD_IDX=$z"; exit 1; }
+done
+echo OK
+'''
+        res = self.run_bash(script)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_init_err_returns_nonzero_when_auto_exit_disabled(self):
+        script = functions("src/init.sh", "err") + '''
+is_err="ERROR"
+is_dont_auto_exit=1
+err "boom" >/dev/null
+'''
+        res = self.run_bash(script)
+        self.assertEqual(res.returncode, 1)
+
+    def test_core_is_test_uuid_strict_and_version_comparison_handles_2x(self):
+        script = functions("src/core.sh", "is_test") + '''
+[[ -n $(is_test uuid "12345678-1234-1234-1234-123456789abc") ]] || exit 1
+[[ -z $(is_test uuid "12345678-1234-1234-1234-123456789abc\\";bad") ]] || exit 2
+[[ -z $(is_test uuid "prefix-12345678-1234-1234-1234-123456789abc") ]] || exit 3
+for ver in v2.0.0 v1.14.0-beta.1 1.14.0; do
+    ver_clean=${ver#v}
+    ver_clean=${ver_clean%%[-+]*}
+    IFS=. read -r maj min _ <<<"$ver_clean"
+    ((10#$maj > 1 || (10#$maj == 1 && 10#$min >= 14))) || exit 4
+done
+echo OK
+'''
+        res = self.run_bash(script)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_acl_addr_family_into_and_port_chunks_zero_fork(self):
+        script = (
+            ACL_GLOBALS + "\n"
+            + functions("src/acl.sh", "_acl_addr_family_into", "acl_port_chunks")
+            + '''
+_acl_addr_family_into "203.0.113.7" fam4
+_acl_addr_family_into "2001:db8::/32" fam6
+_acl_addr_family_into "bad.ip" fambad
+acl_ports=($(seq 8001 8018))
+acl_port_chunks
+printf '%s|%s|%s|%d|%s|%s\\n' "$fam4" "$fam6" "$fambad" "${#acl_tmp_port_chunks[@]}" "${acl_tmp_port_chunks[0]}" "${acl_tmp_port_chunks[1]}"
+'''
+        )
+        res = self.run_bash(script)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        expected_c1 = ",".join(str(p) for p in range(8001, 8016))
+        self.assertEqual(res.stdout.strip(), f"ipv4|ipv6|invalid|2|{expected_c1}|8016,8017,8018")
+
+    def test_acl_apply_locked_skips_when_disabled(self):
+        script = (
+            ACL_GLOBALS + "\n"
+            + functions("src/acl.sh", "acl_apply_locked")
+            + '''
+acl_state_load() { acl_enabled=false; acl_allow=("203.0.113.7"); }
+_acl_apply_loaded() { echo "SHOULD_NOT_APPLY"; return 1; }
+acl_apply_locked ""
+'''
+        )
+        res = self.run_bash(script)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("SHOULD_NOT_APPLY", res.stdout)
 
 
 if __name__ == "__main__":

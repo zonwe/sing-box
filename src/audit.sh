@@ -21,7 +21,7 @@ audit_require_root() {
 }
 
 audit_random_token() {
-    od -An -N24 -tx1 /dev/urandom | tr -d ' \n'
+    head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'
 }
 
 audit_config_get() {
@@ -83,28 +83,50 @@ audit_install_python() {
 audit_service_action() {
     local action=$1
     local quiet=$2
+    local action_err= result=0
     if [[ $is_systemd ]]; then
-        systemctl "$action" "$is_audit_name" 2>/dev/null
+        if [[ $quiet ]]; then
+            systemctl "$action" "$is_audit_name" 2>/dev/null || result=$?
+        else
+            action_err=$(systemctl "$action" "$is_audit_name" 2>&1) || result=$?
+        fi
     elif [[ $is_openrc ]]; then
         case $action in
         enable)
-            rc-update add "$is_audit_name" default 2>/dev/null
+            if [[ $quiet ]]; then
+                rc-update add "$is_audit_name" default 2>/dev/null || result=$?
+            else
+                action_err=$(rc-update add "$is_audit_name" default 2>&1) || result=$?
+            fi
             ;;
         disable)
-            rc-update del "$is_audit_name" default 2>/dev/null
+            if [[ $quiet ]]; then
+                rc-update del "$is_audit_name" default 2>/dev/null || result=$?
+            else
+                action_err=$(rc-update del "$is_audit_name" default 2>&1) || result=$?
+            fi
             ;;
         *)
-            rc-service "$is_audit_name" "$action" 2>/dev/null
+            if [[ $quiet ]]; then
+                rc-service "$is_audit_name" "$action" 2>/dev/null || result=$?
+            else
+                action_err=$(rc-service "$is_audit_name" "$action" 2>&1) || result=$?
+            fi
             ;;
         esac
     fi
-    local result=$?
     [[ $quiet ]] && return $result
     if [[ $result == 0 ]]; then
         _green "\n审计服务已${action}.\n"
     else
-        err "审计服务执行 $action 失败, 请使用 $is_core audit status 查看状态."
+        err "审计服务执行 $action 失败, 请使用 $is_core audit status 查看状态.${action_err:+ ($action_err)}"
     fi
+}
+
+_audit_local_wget() {
+    # 清除代理环境变量而非依赖 --no-proxy, 兼容 Alpine BusyBox wget 并防令牌外泄.
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+    _wget "$@"
 }
 
 audit_service_is_ready() {
@@ -112,19 +134,28 @@ audit_service_is_ready() {
     local port=$2
     local health_host=$listen
     local attempt
+    local max_attempts=${is_audit_ready_timeout:-60}
+    local inactive_streak=0
+    [[ $max_attempts =~ ^[0-9]+$ && $max_attempts -ge 1 ]] || max_attempts=60
     [[ $health_host == 0.0.0.0 ]] && health_host=127.0.0.1
-    for attempt in 1 2 3 4 5; do
+    for ((attempt = 1; attempt <= max_attempts; attempt++)); do
         sleep 1
         if [[ $is_systemd ]]; then
-            systemctl is-active --quiet "$is_audit_name" || continue
+            if ! systemctl is-active --quiet "$is_audit_name"; then
+                inactive_streak=$((inactive_streak + 1))
+                ((inactive_streak >= 5)) && return 1
+                continue
+            fi
         elif [[ $is_openrc ]]; then
-            rc-service "$is_audit_name" status &>/dev/null || continue
+            if ! rc-service "$is_audit_name" status &>/dev/null; then
+                inactive_streak=$((inactive_streak + 1))
+                ((inactive_streak >= 5)) && return 1
+                continue
+            fi
         fi
-        (
-            # 清除代理环境变量而非依赖 --no-proxy, 兼容 Alpine BusyBox wget 并防令牌外泄.
-            unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
-            _wget -qO- -t 1 -T 2 "http://$health_host:$port/api/health" 2>/dev/null
-        ) | jq -e '.ok == true' &>/dev/null && return 0
+        inactive_streak=0
+        (_audit_local_wget -qO- -t 1 -T 2 "http://$health_host:$port/api/health" 2>/dev/null) |
+            jq -e '.ok == true' &>/dev/null && return 0
     done
     return 1
 }
@@ -146,23 +177,74 @@ audit_sync_permissions() {
     fi
 }
 
-# systemd 下优先以低权限审计用户执行 --check/--purge, 并用 trap 兜底修复 WAL/SHM 属主.
+# systemd 下优先以低权限审计用户执行 --check/--purge, 未降权时用 trap 兜底修复 WAL/SHM 属主.
 _audit_run_python() {
     local audit_user=${is_audit_user:-$is_audit_name}
+    if [[ $is_systemd && $EUID == 0 && $audit_user ]] && id -u "$audit_user" &>/dev/null; then
+        if type -P runuser &>/dev/null; then
+            runuser -u "$audit_user" -- python3 "$is_audit_server" "$@"
+            return $?
+        elif type -P su &>/dev/null; then
+            local cmd_str
+            printf -v cmd_str '%q ' python3 "$is_audit_server" "$@"
+            su -s /bin/sh "$audit_user" -c "$cmd_str"
+            return $?
+        fi
+    fi
     (
         trap 'audit_sync_permissions' EXIT
-        if [[ $is_systemd && $EUID == 0 && $audit_user ]] && id -u "$audit_user" &>/dev/null; then
-            if type -P runuser &>/dev/null; then
-                runuser -u "$audit_user" -- python3 "$is_audit_server" "$@"
-                exit $?
-            elif type -P su &>/dev/null; then
-                local cmd_str
-                printf -v cmd_str '%q ' python3 "$is_audit_server" "$@"
-                su -s /bin/sh "$audit_user" -c "$cmd_str"
-                exit $?
+        python3 "$is_audit_server" "$@"
+    )
+}
+
+_audit_update_config() {
+    local jq_filter=$1 new_listen=$2 new_port=$3 skip_restart=${4:-0}
+    shift 4
+    (
+        local cfg_dir config_tmp= config_backup= check_err audit_user=${is_audit_user:-$is_audit_name}
+        trap 'rm -f -- "$config_tmp" "$config_backup"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        cfg_dir=$(dirname -- "$is_audit_config")
+        config_tmp=$(mktemp "$cfg_dir/.config.tmp.XXXXXX") || {
+            err "无法创建临时配置文件."
+            exit 1
+        }
+        config_backup=$(mktemp "$cfg_dir/.config.bak.XXXXXX") || {
+            err "无法创建配置备份文件."
+            exit 1
+        }
+        chmod 600 "$config_tmp" "$config_backup"
+        if ! cp -f "$is_audit_config" "$config_backup"; then
+            err "备份审计配置失败."
+            exit 1
+        fi
+        if ! jq "$@" "$jq_filter" "$is_audit_config" >"$config_tmp" || [[ ! -s $config_tmp ]]; then
+            err "写入审计配置失败."
+            exit 1
+        fi
+        if id -u "$audit_user" &>/dev/null; then
+            chown "root:$audit_user" "$config_tmp" 2>/dev/null
+        fi
+        chmod 640 "$config_tmp"
+        if ! check_err=$(_audit_run_python --config "$config_tmp" --check 2>&1); then
+            err "新配置验证失败.${check_err:+ ($check_err)}"
+            exit 1
+        fi
+        mv -f "$config_tmp" "$is_audit_config"
+        config_tmp=
+        audit_sync_permissions
+        if [[ $skip_restart != 1 ]]; then
+            if ! audit_service_action restart quiet || ! audit_service_is_ready "$new_listen" "$new_port"; then
+                mv -f "$config_backup" "$is_audit_config"
+                config_backup=
+                audit_sync_permissions
+                audit_service_action restart quiet
+                err "审计服务无法使用新配置启动, 已恢复原配置."
+                exit 1
             fi
         fi
-        python3 "$is_audit_server" "$@"
+        exit 0
     )
 }
 
@@ -242,7 +324,7 @@ audit_enable() {
     local listen=${requested_listen:-127.0.0.1}
     local port=${requested_port:-9091}
     local controller controller_secret collector_url web_token managed_clash_api=false
-    local config_tmp config_backup config_changed core_backup core_changed current_listen current_port cfg_dir core_dir
+    local config_tmp config_changed core_backup core_changed current_listen current_port cfg_dir core_dir check_err
 
     if [[ -f $is_audit_config ]]; then
         current_listen=$(audit_config_get '.listen')
@@ -262,54 +344,23 @@ audit_enable() {
             if [[ $port != "$current_port" && $(is_test port_used "$port") ]]; then
                 err "前端端口 ($port) 已被占用, 请指定其他端口: $is_core audit enable $listen <port>"
             fi
-            cfg_dir=$(dirname -- "$is_audit_config")
-            config_backup=$(mktemp "$cfg_dir/.config.bak.XXXXXX") || err "无法创建配置备份文件."
-            config_tmp=$(mktemp "$cfg_dir/.config.tmp.XXXXXX") || {
-                rm -f "$config_backup"
-                err "无法创建临时配置文件."
-            }
-            chmod 600 "$config_backup" "$config_tmp"
-            cp -f "$is_audit_config" "$config_backup"
-            if ! jq --arg listen "$listen" --argjson port "$port" \
-                '.listen = $listen | .port = $port' "$is_audit_config" >"$config_tmp"; then
-                rm -f "$config_tmp" "$config_backup"
-                err "更新审计监听配置失败."
-            fi
-            chmod 600 "$config_tmp"
-            mv -f "$config_tmp" "$is_audit_config"
-            audit_sync_permissions
-            if ! _audit_run_python --config "$is_audit_config" --check &>/dev/null; then
-                mv -f "$config_backup" "$is_audit_config"
-                audit_sync_permissions
-                err "新配置验证失败, 已恢复原配置."
-            fi
+            _audit_update_config '.listen = $listen | .port = $port' "$listen" "$port" 1 \
+                --arg listen "$listen" --argjson port "$port" || exit 1
             config_changed=1
         fi
         load systemd.sh
         install_service "$is_audit_name" &>/dev/null
         audit_service_action enable quiet
-        if ! audit_service_action restart quiet && ! audit_service_action start quiet; then
+        if (! audit_service_action restart quiet && ! audit_service_action start quiet) ||
+            ! audit_service_is_ready "$listen" "$port"; then
             if [[ $config_changed ]]; then
-                mv -f "$config_backup" "$is_audit_config"
-                audit_sync_permissions
-                audit_service_action restart quiet
+                _audit_update_config '.listen = $listen | .port = $port' "$current_listen" "$current_port" 0 \
+                    --arg listen "$current_listen" --argjson port "$current_port" &>/dev/null
                 err "审计服务无法使用新监听配置启动, 已恢复原配置."
             fi
             err "审计服务启动失败, 请运行: $is_core audit status"
         fi
-        if ! audit_service_is_ready "$listen" "$port"; then
-            if [[ $config_changed ]]; then
-                mv -f "$config_backup" "$is_audit_config"
-                audit_sync_permissions
-                audit_service_action restart quiet
-                err "审计服务无法使用新监听配置启动, 已恢复原配置."
-            fi
-            err "审计服务启动失败, 请运行: $is_core audit status"
-        fi
-        [[ $config_changed ]] && {
-            rm -f "$config_backup"
-            _green "\n审计监听已更新: $listen:$port\n"
-        }
+        [[ $config_changed ]] && _green "\n审计监听已更新: $listen:$port\n"
         audit_status
         return
     fi
@@ -415,27 +466,25 @@ audit_enable() {
         err "生成审计配置失败."
     }
     mv -f "$config_tmp" "$is_audit_config"
-    chmod 600 "$is_audit_config"
     audit_sync_permissions
 
-    if ! _audit_run_python --config "$is_audit_config" --check &>/dev/null; then
+    if ! check_err=$(_audit_run_python --config "$is_audit_config" --check 2>&1); then
         rm -f "$is_audit_config"
         [[ $core_backup && -f $core_backup ]] && mv -f "$core_backup" "$is_config_json"
-        err "审计服务配置验证失败."
+        err "审计服务配置验证失败.${check_err:+ ($check_err)}"
     fi
 
     load systemd.sh
     install_service "$is_audit_name" &>/dev/null
-    audit_sync_permissions
-    [[ $core_changed ]] && manage restart &>/dev/null
-    audit_service_action restart quiet || audit_service_action start quiet
-    if ! audit_service_is_ready "$listen" "$port"; then
+    [[ $core_changed ]] && manage restart 9>&- &>/dev/null
+    if (! audit_service_action restart quiet && ! audit_service_action start quiet) ||
+        ! audit_service_is_ready "$listen" "$port"; then
         # 回滚删除配置前先停止并禁用刚拉起的审计服务 (兼容 systemd/OpenRC), 避免残留进程持续报错.
         audit_service_action stop quiet
         audit_service_action disable quiet
         [[ $core_backup && -f $core_backup ]] && {
             mv -f "$core_backup" "$is_config_json"
-            manage restart &>/dev/null
+            manage restart 9>&- &>/dev/null
         }
         rm -f "$is_audit_config"
         err "审计服务启动失败, 请运行: $is_core audit status"
@@ -469,37 +518,28 @@ audit_status() {
         msg "启用命令: $is_core audit enable\n"
         return
     fi
-    local service_status health health_host listen port summary token
-    local interval idle_interval refresh_interval
+    local service_status health="" health_host listen port retention_days interval idle_interval refresh_interval token summary=""
     if [[ $is_systemd ]]; then
         service_status=$(systemctl is-active "$is_audit_name" 2>/dev/null)
     elif [[ $is_openrc ]]; then
         service_status=$(rc-service "$is_audit_name" status 2>/dev/null | grep -qi started && echo active)
     fi
-    listen=$(audit_config_get '.listen')
-    port=$(audit_config_get '.port')
+    IFS=$'\t' read -r listen port retention_days interval idle_interval refresh_interval token < <(
+        jq -r '[(.listen // ""), (.port // ""), (.retention_days // ""), (.poll_interval // 1), (.idle_interval // 5), (.refresh_interval // 15), (.web_token // "")] | @tsv' \
+            "$is_audit_config" 2>/dev/null
+    )
     health_host=$listen
-    [[ $listen == 0.0.0.0 ]] && health_host=127.0.0.1
+    [[ $health_host == 0.0.0.0 ]] && health_host=127.0.0.1
     if [[ $service_status == active ]]; then
         service_status=$(_green running)
+        health=$(_audit_local_wget -qO- -T 5 "http://$health_host:$port/api/health" 2>/dev/null)
+        summary=$(_audit_local_wget -qO- -T 5 --header="Authorization: Bearer $token" "http://$health_host:$port/api/summary?range=24h" 2>/dev/null)
     else
         service_status=$(_red_bg stopped)
     fi
-    health=$(
-        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
-        _wget -qO- -T 5 "http://$health_host:$port/api/health" 2>/dev/null
-    )
-    token=$(audit_config_get '.web_token')
-    summary=$(
-        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
-        _wget -qO- -T 5 --header="Authorization: Bearer $token" "http://$health_host:$port/api/summary?range=24h" 2>/dev/null
-    )
     msg "\n流量审计: $service_status"
     msg "监听地址: $listen:$port"
-    msg "数据保留: $(audit_config_get '.retention_days') 天"
-    interval=$(audit_config_get '.poll_interval')
-    idle_interval=$(audit_config_get '.idle_interval')
-    refresh_interval=$(audit_config_get '.refresh_interval')
+    msg "数据保留: $retention_days 天"
     msg "采集间隔: ${interval:-1} 秒, 空闲时 ${idle_interval:-5} 秒"
     msg "页面刷新: ${refresh_interval:-15} 秒 (页面在后台时暂停)"
     if [[ $(jq -r '.ok // false' <<<"$health" 2>/dev/null) == true ]]; then
@@ -519,35 +559,49 @@ audit_status() {
 audit_set() {
     audit_require_root
     [[ -f $is_audit_config ]] || err "流量审计尚未启用."
-    local option=$1 value=$2 config_tmp config_backup current_listen current_port new_listen new_port cfg_dir jq_ok=0
+    local option=$1 value=$2 current_listen current_port new_listen new_port jq_filter jq_type=--argjson
     [[ $option && $value ]] || err "正确使用: $is_core audit set <listen|port|retention|interval|idle|refresh|token> <value>"
-    # 先完成所有参数校验再创建临时文件, 避免校验失败时在 /tmp 残留临时文件.
+    # 先完成所有参数校验再创建临时文件, 避免校验失败时残留临时文件.
     case $option in
     listen)
         audit_validate_listen "$value"
+        jq_filter='.listen = $value'
+        jq_type=--arg
         ;;
     port)
         audit_validate_port "$value"
+        value=$((10#$value))
         current_port=$(audit_config_get '.port')
         if [[ $value != "$current_port" && $(is_test port_used "$value") ]]; then
             err "端口 ($value) 已被占用."
         fi
+        jq_filter='.port = $value'
         ;;
     retention)
-        [[ $value =~ ^[0-9]+$ && $value -ge 1 && $value -le 3650 ]] || err "retention 必须为 1 到 3650 天."
+        [[ $value =~ ^[0-9]+$ && 10#$value -ge 1 && 10#$value -le 3650 ]] || err "retention 必须为 1 到 3650 天."
+        value=$((10#$value))
+        jq_filter='.retention_days = $value'
         ;;
     interval)
-        [[ $value =~ ^[0-9]+$ && $value -ge 1 && $value -le 60 ]] || err "interval 必须为 1 到 60 秒."
+        [[ $value =~ ^[0-9]+$ && 10#$value -ge 1 && 10#$value -le 60 ]] || err "interval 必须为 1 到 60 秒."
+        value=$((10#$value))
+        jq_filter='.poll_interval = $value'
         ;;
     idle)
-        [[ $value =~ ^[0-9]+$ && $value -ge 0 && $value -le 60 ]] || err "idle 必须为 0 到 60 秒 (0 表示不降频)."
+        [[ $value =~ ^[0-9]+$ && 10#$value -ge 0 && 10#$value -le 60 ]] || err "idle 必须为 0 到 60 秒 (0 表示不降频)."
+        value=$((10#$value))
+        jq_filter='.idle_interval = $value'
         ;;
     refresh)
-        [[ $value =~ ^[0-9]+$ && $value -ge 5 && $value -le 3600 ]] || err "refresh 必须为 5 到 3600 秒."
+        [[ $value =~ ^[0-9]+$ && 10#$value -ge 5 && 10#$value -le 3600 ]] || err "refresh 必须为 5 到 3600 秒."
+        value=$((10#$value))
+        jq_filter='.refresh_interval = $value'
         ;;
     token)
         [[ $value == reset ]] && value=$(audit_random_token)
         [[ ${#value} -ge 16 ]] || err "访问令牌至少需要 16 个字符, 或使用 reset 自动生成."
+        jq_filter='.web_token = $value'
+        jq_type=--arg
         ;;
     *)
         err "无法识别配置项 ($option)."
@@ -559,59 +613,7 @@ audit_set() {
     new_port=$current_port
     [[ $option == listen ]] && new_listen=$value
     [[ $option == port ]] && new_port=$value
-    cfg_dir=$(dirname -- "$is_audit_config")
-    config_tmp=$(mktemp "$cfg_dir/.config.tmp.XXXXXX") || err "无法创建临时配置文件."
-    config_backup=$(mktemp "$cfg_dir/.config.bak.XXXXXX") || {
-        rm -f "$config_tmp"
-        err "无法创建配置备份文件."
-    }
-    chmod 600 "$config_tmp" "$config_backup"
-    if ! cp -f "$is_audit_config" "$config_backup"; then
-        rm -f "$config_tmp" "$config_backup"
-        err "备份审计配置失败."
-    fi
-    case $option in
-    listen)
-        jq --arg value "$value" '.listen = $value' "$is_audit_config" >"$config_tmp" && jq_ok=1
-        ;;
-    port)
-        jq --argjson value "$value" '.port = $value' "$is_audit_config" >"$config_tmp" && jq_ok=1
-        ;;
-    retention)
-        jq --argjson value "$value" '.retention_days = $value' "$is_audit_config" >"$config_tmp" && jq_ok=1
-        ;;
-    interval)
-        jq --argjson value "$value" '.poll_interval = $value' "$is_audit_config" >"$config_tmp" && jq_ok=1
-        ;;
-    idle)
-        jq --argjson value "$value" '.idle_interval = $value' "$is_audit_config" >"$config_tmp" && jq_ok=1
-        ;;
-    refresh)
-        jq --argjson value "$value" '.refresh_interval = $value' "$is_audit_config" >"$config_tmp" && jq_ok=1
-        ;;
-    token)
-        jq --arg value "$value" '.web_token = $value' "$is_audit_config" >"$config_tmp" && jq_ok=1
-        ;;
-    esac
-    if [[ $jq_ok != 1 || ! -s $config_tmp ]]; then
-        rm -f "$config_tmp" "$config_backup"
-        err "写入审计配置失败."
-    fi
-    chmod 600 "$config_tmp"
-    mv -f "$config_tmp" "$is_audit_config"
-    audit_sync_permissions
-    if ! _audit_run_python --config "$is_audit_config" --check &>/dev/null; then
-        mv -f "$config_backup" "$is_audit_config"
-        audit_sync_permissions
-        err "新配置验证失败."
-    fi
-    if ! audit_service_action restart quiet || ! audit_service_is_ready "$new_listen" "$new_port"; then
-        mv -f "$config_backup" "$is_audit_config"
-        audit_sync_permissions
-        audit_service_action restart quiet
-        err "审计服务无法使用新配置启动, 已恢复原配置."
-    fi
-    rm -f "$config_backup"
+    _audit_update_config "$jq_filter" "$new_listen" "$new_port" 0 "$jq_type" value "$value" || return 1
     _green "\n审计配置已更新: $option\n"
 }
 
@@ -642,10 +644,7 @@ audit_export() {
     url="http://$listen:$port/api/$endpoint?format=$format&range=$range"
     [[ ! -d $output ]] || { err "导出路径不能是目录: $output"; return 1; }
     output_tmp=$(mktemp "${output}.tmp.XXXXXX") || { err "无法创建导出临时文件."; return 1; }
-    if ! (
-        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
-        _wget -q -T 120 --header="Authorization: Bearer $token" -O "$output_tmp" "$url"
-    ); then
+    if ! (_audit_local_wget -q -T 120 --header="Authorization: Bearer $token" -O "$output_tmp" "$url"); then
         rm -f -- "$output_tmp"
         err "导出失败, 请确认审计服务正在运行."
         return 1
@@ -701,9 +700,10 @@ audit_uninstall() {
         read -r REPLY
         [[ ${REPLY,,} == y ]] || err "已取消卸载."
     fi
-    managed=$(audit_config_get '.managed_clash_api')
-    controller=$(audit_config_get '.managed_controller')
-    managed_secret=$(audit_config_get '.collector_secret')
+    IFS=$'\t' read -r managed controller managed_secret < <(
+        jq -r '[(.managed_clash_api // false), (.managed_controller // ""), (.collector_secret // "")] | @tsv' \
+            "$is_audit_config" 2>/dev/null
+    )
     audit_remove_service
     if [[ $managed == true && -f $is_config_json ]]; then
         config_tmp=$(mktemp "$(dirname -- "$is_config_json")/.config.tmp.XXXXXX") && {
