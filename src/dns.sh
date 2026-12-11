@@ -97,7 +97,7 @@ dns_set() {
         fi
     fi
     write_config "$is_config_json" "$new_json" || return 1
-    manage restart &
+    manage restart 9>&- &
     msg "\n已更新 DNS 为: $(_green "$is_dns_use_bak")\n"
 }
 dns_set_server() {

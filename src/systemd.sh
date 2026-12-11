@@ -1,6 +1,6 @@
 # detect init system
-is_systemd=$(type -P systemctl)
-is_openrc=$(type -P rc-service)
+[[ $is_systemd ]] || is_systemd=$(type -P systemctl)
+[[ $is_openrc ]] || is_openrc=$(type -P rc-service)
 
 # 读取主机总内存 (MiB), 不可读时回退中配 2048 MiB.
 _systemd_mem_mb() {
@@ -227,6 +227,7 @@ EOF
     $is_audit_name)
         local python_bin audit_user audit_group audit_caps= cpu_quota mem_high mem_max
         python_bin=$(type -P python3)
+        [[ $python_bin ]] || err "找不到 python3."
         audit_user=${is_audit_user:-$is_audit_name}
         if ensure_audit_user; then
             audit_group=$audit_user
@@ -351,10 +352,6 @@ respawn_delay=3
 respawn_max=10
 respawn_period=60
 
-start_pre() {
-    checkpath -d -m 0755 "/var/log/$is_core"
-}
-
 depend() {
     need net
     after firewall
@@ -365,6 +362,7 @@ EOF
     $is_audit_name)
         local python_bin
         python_bin=$(type -P python3)
+        [[ $python_bin ]] || err "找不到 python3."
         cat >"$init_dir/$is_audit_name" <<EOF
 #!/sbin/openrc-run
 

@@ -39,7 +39,7 @@ is_warn=$(_red_bg 警告!)
 
 err() {
     echo -e "\n$is_err $@\n"
-    [[ $is_dont_auto_exit ]] && return
+    [[ $is_dont_auto_exit ]] && return 1
     exit 1
 }
 
@@ -100,7 +100,10 @@ is_caddy_conf=$is_caddy_dir/$author
 is_systemd=$(type -P systemctl)
 is_openrc=$(type -P rc-service)
 if [[ $is_systemd ]]; then
-    is_caddy_service=$(systemctl list-units --full -all | grep caddy.service)
+    if [[ -f /etc/systemd/system/caddy.service || -f /lib/systemd/system/caddy.service ]] ||
+        systemctl list-unit-files caddy.service &>/dev/null; then
+        is_caddy_service=1
+    fi
 elif [[ $is_openrc ]]; then
     [[ -f /etc/init.d/caddy ]] && is_caddy_service=1
 fi
@@ -128,7 +131,7 @@ else
     is_core_stop=1
 fi
 if [[ -f $is_audit_config ]]; then
-    if [[ $(pgrep -f "$is_audit_server --config $is_audit_config") ]]; then
+    if [[ $(pgrep -f "$is_audit_server --config $is_audit_config$") ]]; then
         is_audit_status=$(_green running)
     else
         is_audit_status=$(_red_bg stopped)
@@ -145,10 +148,12 @@ if [[ -f $is_caddy_bin && -d $is_caddy_dir && $is_caddy_service ]]; then
         }
     fi
     is_caddy_ver=$($is_caddy_bin version | head -n1 | cut -d " " -f1)
-    is_tmp_http_port=$(grep -E '^ {2,}http_port|^http_port' $is_caddyfile | grep -E -o [0-9]+)
-    is_tmp_https_port=$(grep -E '^ {2,}https_port|^https_port' $is_caddyfile | grep -E -o [0-9]+)
-    [[ $is_tmp_http_port ]] && is_http_port=$is_tmp_http_port
-    [[ $is_tmp_https_port ]] && is_https_port=$is_tmp_https_port
+    if [[ -f $is_caddyfile ]]; then
+        is_tmp_http_port=$(grep -E '^ {2,}http_port|^http_port' "$is_caddyfile" | grep -E -o '[0-9]+')
+        is_tmp_https_port=$(grep -E '^ {2,}https_port|^https_port' "$is_caddyfile" | grep -E -o '[0-9]+')
+        [[ $is_tmp_http_port ]] && is_http_port=$is_tmp_http_port
+        [[ $is_tmp_https_port ]] && is_https_port=$is_tmp_https_port
+    fi
     if [[ $(pgrep -f $is_caddy_bin) ]]; then
         is_caddy_status=$(_green running)
     else

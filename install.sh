@@ -164,6 +164,16 @@ validate_audit_listen_arg() {
 
 # install dependent pkg
 install_pkg() {
+    if [[ $cmd =~ apk ]]; then
+        msg warn "安装依赖包 > $*"
+        local pkg_err
+        if ! pkg_err=$(apk update 2>&1 && apk add "$@" 2>&1); then
+            [[ $pkg_err ]] && printf '%s\n' "$pkg_err" >&2
+            return 1
+        fi
+        >$is_pkg_ok
+        return 0
+    fi
     cmd_not_found=
     for i in $*; do
         if [[ $i == ca-certificates ]]; then
@@ -175,22 +185,20 @@ install_pkg() {
     if [[ $cmd_not_found ]]; then
         pkg=$(echo $cmd_not_found | sed 's/,/ /g')
         msg warn "安装依赖包 >${pkg}"
-        if [[ $cmd =~ apk ]]; then
-            apk update &>/dev/null
-            apk add $pkg &>/dev/null
-        else
-            $cmd install -y $pkg &>/dev/null
-            if [[ $? != 0 ]]; then
-                [[ $cmd =~ yum ]] && yum install epel-release -y &>/dev/null
-                if [[ $cmd =~ zypper ]]; then
-                    $cmd --non-interactive refresh &>/dev/null
-                else
-                    $cmd update -y &>/dev/null
-                fi
-                $cmd install -y $pkg &>/dev/null
+        local pkg_err
+        if ! pkg_err=$($cmd install -y $pkg 2>&1); then
+            [[ $cmd =~ yum ]] && yum install epel-release -y &>/dev/null
+            if [[ $cmd =~ zypper ]]; then
+                $cmd --non-interactive refresh &>/dev/null
+            else
+                $cmd update -y &>/dev/null
+            fi
+            if ! pkg_err=$($cmd install -y $pkg 2>&1); then
+                [[ $pkg_err ]] && printf '%s\n' "$pkg_err" >&2
+                return 1
             fi
         fi
-        [[ $? == 0 ]] && >$is_pkg_ok
+        >$is_pkg_ok
     else
         >$is_pkg_ok
     fi
@@ -252,8 +260,8 @@ download() {
 
 # get server ip
 get_ip() {
-    export "$(_wget -4 -qO- https://one.one.one.one/cdn-cgi/trace | grep ip=)" &>/dev/null
-    [[ -z $ip ]] && export "$(_wget -6 -qO- https://one.one.one.one/cdn-cgi/trace | grep ip=)" &>/dev/null
+    ip=$(_wget -4 -qO- https://one.one.one.one/cdn-cgi/trace | awk -F= '$1=="ip"{print $2;exit}')
+    [[ -z $ip ]] && ip=$(_wget -6 -qO- https://one.one.one.one/cdn-cgi/trace | awk -F= '$1=="ip"{print $2;exit}')
 }
 
 # check background tasks status
@@ -343,10 +351,10 @@ pass_args() {
             [[ -z $2 || $2 == -* ]] && {
                 err "($1) 缺少必需参数, 正确使用示例: [$1 9091]"
             }
-            [[ $2 =~ ^[0-9]+$ && $2 -ge 1 && $2 -le 65535 ]] || {
+            [[ $2 =~ ^[0-9]+$ && 10#$2 -ge 1 && 10#$2 -le 65535 ]] || {
                 err "($2) 不是有效的审计页面端口, 请输入 1 到 65535."
             }
-            is_audit_port=$2
+            is_audit_port=$((10#$2))
             shift 2
             ;;
         -p | --proxy)
@@ -390,7 +398,7 @@ validate_archive() {
     done <<<"$listing"
     listing=$(tar tvzf "$archive") || return 1
     # Release packages contain ordinary files/directories, never links outside the stage.
-    [[ ! $(grep -E '^[lh]' <<<"$listing") ]]
+    ! grep -qE '^[lh]' <<<"$listing"
 }
 
 validate_scripts() {
@@ -421,7 +429,7 @@ update_service_running() {
 }
 
 update_service_restart() {
-    local service=$1 attempt listen port
+    local service=$1 attempt listen port max_attempts=5 inactive_streak=0
     if [[ $is_systemd ]]; then
         systemctl restart "$service" || return 1
     elif [[ $is_openrc ]]; then
@@ -429,14 +437,29 @@ update_service_restart() {
     else
         return 1
     fi
-    for attempt in 1 2 3 4 5; do
+    if [[ $service == "$is_audit_name" ]]; then
+        max_attempts=${is_audit_ready_timeout:-60}
+        [[ $max_attempts =~ ^[0-9]+$ && $max_attempts -ge 1 ]] || max_attempts=60
+        listen=$(jq -r '.listen // empty' "$is_audit_config" 2>/dev/null)
+        port=$(jq -r '.port // empty' "$is_audit_config" 2>/dev/null)
+        [[ $listen && $port ]] || return 1
+        [[ $listen == 0.0.0.0 ]] && listen=127.0.0.1
+    fi
+    for ((attempt = 1; attempt <= max_attempts; attempt++)); do
         sleep 1
-        update_service_running "$service" || continue
+        if ! update_service_running "$service"; then
+            inactive_streak=$((inactive_streak + 1))
+            ((inactive_streak >= 5)) && return 1
+            continue
+        fi
+        inactive_streak=0
         if [[ $service == "$is_audit_name" ]]; then
-            listen=$(jq -r '.listen' "$is_audit_config")
-            port=$(jq -r '.port' "$is_audit_config")
-            [[ $listen == 0.0.0.0 ]] && listen=127.0.0.1
-            _wget --no-proxy -qO- -t 1 -T 2 "http://$listen:$port/api/health" | jq -e '.ok == true' &>/dev/null || continue
+            (
+                # 清除代理环境变量与 -p 代理设置而非依赖 --no-proxy, 兼容 Alpine BusyBox wget.
+                proxy=
+                unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+                _wget -qO- -t 1 -T 2 "http://$listen:$port/api/health" 2>/dev/null
+            ) | jq -e '.ok == true' &>/dev/null || continue
         fi
         return 0
     done
@@ -575,14 +598,7 @@ main() {
     fi
 
     # install dependent pkg
-    if [[ $cmd =~ apk ]]; then
-        # Alpine: force install full versions to replace BusyBox applets
-        apk update &>/dev/null
-        apk add $is_pkg &>/dev/null
-        [[ $? == 0 ]] && >$is_pkg_ok
-    else
-        install_pkg $is_pkg
-    fi
+    install_pkg $is_pkg
     [[ -f $is_pkg_ok ]] || exit_and_del_tmpdir
 
     # jq

@@ -121,11 +121,12 @@ _open_bbr() {
     }
 
     # 使用 sysctl -p <file> 兼容 procps 与 Alpine BusyBox sysctl (无需 /etc/sysctl.conf).
-    sysctl -p "$sysctl_file" &>/dev/null
+    local sysctl_out
+    sysctl_out=$(sysctl -p "$sysctl_file" 2>&1)
     actual_cc=$(cat "$cc_path" 2>/dev/null)
     actual_qdisc=$(cat "$qdisc_path" 2>/dev/null)
     if [[ $actual_cc != bbr ]]; then
-        err "BBR 启用未生效 (当前 tcp_congestion_control=${actual_cc:-未知}, default_qdisc=${actual_qdisc:-未知}), 请检查内核或容器权限."
+        err "BBR 启用未生效 (当前 tcp_congestion_control=${actual_cc:-未知}, default_qdisc=${actual_qdisc:-未知}), 请检查内核或容器权限.${sysctl_out:+ ($sysctl_out)}"
     fi
     echo
     _green "..已经启用 BBR 与网络栈分层优化 (qdisc: ${actual_qdisc:-未知}, cc: $actual_cc, 配置: $sysctl_file)...."

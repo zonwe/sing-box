@@ -96,19 +96,22 @@ servername_list=(
 # shuf fallback for systems without shuf (e.g., Alpine BusyBox)
 if ! type -P shuf &>/dev/null; then
     shuf() {
-        local min max n
+        local min=0 max=0 n=1
         while [[ $# -gt 0 ]]; do
             case $1 in
-            -i) IFS=- read min max <<<"$2"; shift 2 ;;
+            -i) IFS=- read -r min max <<<"$2"; shift 2 ;;
+            -i*) IFS=- read -r min max <<<"${1#-i}"; shift ;;
             -n) n=$2; shift 2 ;;
+            -n*) n=${1#-n}; shift ;;
+            *) shift ;;
             esac
         done
-        echo $(( RANDOM % (max - min + 1) + min ))
+        echo $(((((RANDOM << 15) | RANDOM) % (max - min + 1)) + min))
     }
 fi
 
 is_random_ss_method=${ss_method_list[$(shuf -i 4-6 -n1)]} # random only use ss2022
-is_random_servername=${servername_list[$(shuf -i 0-${#servername_list[@]} -n1) - 1]}
+is_random_servername=${servername_list[$(shuf -i 0-$((${#servername_list[@]} - 1)) -n1)]}
 
 msg() {
     echo -e "$@"
@@ -132,8 +135,8 @@ get_uuid() {
 
 get_ip() {
     [[ $ip || $is_no_auto_tls || $is_gen || $is_dont_get_ip ]] && return
-    export "$(_wget -4 -qO- https://one.one.one.one/cdn-cgi/trace | grep ip=)" &>/dev/null
-    [[ ! $ip ]] && export "$(_wget -6 -qO- https://one.one.one.one/cdn-cgi/trace | grep ip=)" &>/dev/null
+    ip=$(_wget -4 -qO- https://one.one.one.one/cdn-cgi/trace | awk -F= '$1=="ip"{print $2;exit}')
+    [[ ! $ip ]] && ip=$(_wget -6 -qO- https://one.one.one.one/cdn-cgi/trace | awk -F= '$1=="ip"{print $2;exit}')
     [[ ! $ip ]] && {
         err "获取服务器 IP 失败.."
     }
@@ -191,7 +194,7 @@ is_test() {
         [[ $2 =~ ^/[[:alnum:]_][[:alnum:]_/-]*[[:alnum:]_]$ ]] && printf '%s\n' "$2"
         ;;
     uuid)
-        [[ ${2,,} =~ [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} ]] && printf '%s\n' "$2"
+        [[ ${2,,} =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] && printf '%s\n' "$2"
         ;;
     esac
 
@@ -361,9 +364,13 @@ write_config() {
             # fix-all must be able to repair several incompatible files in one pass.
             check_args=(check -c "$candidate")
         fi
-        if ! jq -e 'type == "object"' "$candidate" &>/dev/null ||
-            ! "$is_core_bin" "${check_args[@]}" &>/dev/null; then
+        local check_err
+        if ! jq -e 'type == "object"' "$candidate" &>/dev/null; then
             err "新配置校验失败, 已保留原配置."
+            exit 1
+        fi
+        if ! check_err=$("$is_core_bin" "${check_args[@]}" 2>&1); then
+            err "新配置校验失败, 已保留原配置.${check_err:+ ($check_err)}"
             exit 1
         fi
         backup_dir=$is_core_dir/backups
@@ -425,7 +432,7 @@ create() {
             create caddy $net
         }
         # restart core
-        manage restart &
+        manage restart 9>&- &
         acl_sync_hook
         ;;
     client)
@@ -446,7 +453,7 @@ create() {
         }
         [[ ! -d $is_caddy_conf ]] && mkdir -p $is_caddy_conf
         caddy_config $2 || return 1
-        manage restart caddy &
+        manage restart caddy 9>&- &
         ;;
     config.json)
         is_log='log:{output:"/var/log/'$is_core'/access.log",level:"info","timestamp":true}'
@@ -465,7 +472,7 @@ create() {
             is_server_config_json=$(jq --argjson experimental "$is_experimental" '.experimental = $experimental' <<<"$is_server_config_json") || return 1
         fi
         write_config "$is_config_json" "$is_server_config_json" || return 1
-        manage restart &
+        manage restart 9>&- &
         ;;
     esac
 }
@@ -572,7 +579,7 @@ change() {
             is_https_port=$is_new_port
             load caddy.sh
             caddy_config $net || return 1
-            manage restart caddy &
+            manage restart caddy 9>&- &
             acl_sync_hook
             info
         else
@@ -709,7 +716,6 @@ change() {
             }
             is_private_key=$is_new_private_key
             is_public_key=$is_new_public_key
-            is_test_json=
             add $net
         fi
         ;;
@@ -739,7 +745,7 @@ change() {
         } || {
             load caddy.sh
             caddy_config proxy || return 1
-            manage restart caddy &
+            manage restart caddy 9>&- &
         }
         msg "\n已更新伪装网站为: $(_green $proxy_site) \n"
         ;;
@@ -765,7 +771,7 @@ del() {
             pause
         fi
         rm -rf $is_conf_dir/"$is_config_file"
-        [[ ! $is_new_json ]] && manage restart &
+        [[ ! $is_new_json ]] && manage restart 9>&- &
         [[ ! $is_no_del_msg ]] && _green "\n已删除: $is_config_file\n"
 
         [[ $is_caddy ]] && {
@@ -776,7 +782,7 @@ del() {
             }
             [[ $is_del_host && $host != $old_host && -f $is_caddy_conf/$is_del_host.conf ]] && {
                 rm -rf $is_caddy_conf/$is_del_host.conf $is_caddy_conf/$is_del_host.conf.add
-                [[ ! $is_new_json ]] && manage restart caddy &
+                [[ ! $is_new_json ]] && manage restart caddy 9>&- &
             }
         }
     fi
@@ -955,9 +961,11 @@ add() {
     [[ ! $is_new_protocol ]] && ask set_protocol
 
     if [[ ${is_new_protocol,,} == 'anytls' ]]; then
-        is_core_major=$(echo "$is_core_ver" | cut -d. -f1)
-        is_core_minor=$(echo "$is_core_ver" | cut -d. -f2)
-        if [[ ${is_core_major:-0} -lt 1 || ${is_core_major:-0} -eq 1 && ${is_core_minor:-0} -lt 12 ]]; then
+        local ver_clean=${is_core_ver#v}
+        ver_clean=${ver_clean%%[-+]*}
+        IFS=. read -r is_core_major is_core_minor _ <<<"$ver_clean"
+        if [[ ! $is_core_major =~ ^[0-9]+$ || ! $is_core_minor =~ ^[0-9]+$ ]] ||
+            ((10#$is_core_major < 1 || (10#$is_core_major == 1 && 10#$is_core_minor < 12))); then
             err "当前 sing-box 版本 ($is_core_ver) 不支持 AnyTLS，请先升级 sing-box core 到 1.12.0 或更高版本。"
         fi
     fi
@@ -1046,7 +1054,7 @@ add() {
 
     # prefer args.
     if [[ $2 ]]; then
-        for v in is_use_port is_use_uuid is_use_host is_use_path is_use_pass is_use_method is_use_door_addr is_use_door_port; do
+        for v in is_use_port is_use_uuid is_use_host is_use_path is_use_pass is_use_method is_use_door_addr is_use_door_port is_use_servername is_use_socks_user is_use_socks_pass; do
             [[ ${!v} == 'auto' ]] && unset $v
         done
 
@@ -1169,18 +1177,16 @@ add() {
         [[ $ss_password ]] && {
             is_test_json=1
             create server Shadowsocks || return 1
-            [[ ! $tmp_uuid ]] && get_uuid
-            is_test_json_save=$is_conf_dir/tmp-test-$tmp_uuid
-            cat <<<"$is_new_json" >$is_test_json_save
-            $is_core_bin check -c $is_test_json_save &>/dev/null
-            if [[ $? != 0 ]]; then
+            is_test_json_save=$(mktemp "${TMPDIR:-/tmp}/sing-box-ss2022.XXXXXX") || return 1
+            printf '%s\n' "$is_new_json" >"$is_test_json_save"
+            if ! "$is_core_bin" check -c "$is_test_json_save" &>/dev/null; then
                 warn "Shadowsocks 协议 ($ss_method) 不支持使用密码 ($(_red_bg $ss_password))\n\n你可以使用命令: $(_green $is_core ss2022) 生成支持的密码.\n\n脚本将自动创建可用密码:)"
                 ss_password=
                 # create new json.
                 json_str=
             fi
             is_test_json=
-            rm -f $is_test_json_save
+            rm -f -- "$is_test_json_save"
         }
 
     fi
@@ -1260,7 +1266,7 @@ get() {
             is_config_name=$is_config_file
 
             if [[ $is_caddy && $host && -f $is_caddy_conf/$host.conf ]]; then
-                is_tmp_https_port=$(grep -E -o "$host:[1-9][0-9]?+" $is_caddy_conf/$host.conf | sed s/.*://)
+                is_tmp_https_port=$(grep -E -o "$host:[1-9][0-9]*" "$is_caddy_conf/$host.conf" | head -n1 | sed 's/.*://')
             fi
             if [[ $host && ! -f $is_caddy_conf/$host.conf ]]; then
                 is_no_auto_tls=1
@@ -1328,8 +1334,11 @@ get() {
             is_users="users:[{password:\"$password\"}]"
             if [[ $is_anytls_domain ]]; then
                 # sing-box >= 1.14.0 uses certificate_provider; older uses acme
-                is_core_minor=$(echo "$is_core_ver" | cut -d. -f2)
-                if [[ ${is_core_minor:-0} -ge 14 ]]; then
+                local ver_clean=${is_core_ver#v}
+                ver_clean=${ver_clean%%[-+]*}
+                IFS=. read -r is_core_major is_core_minor _ <<<"$ver_clean"
+                if [[ $is_core_major =~ ^[0-9]+$ && $is_core_minor =~ ^[0-9]+$ ]] &&
+                    ((10#$is_core_major > 1 || (10#$is_core_major == 1 && 10#$is_core_minor >= 14))); then
                     is_anytls_tls="tls:{enabled:true,certificate_provider:{type:\"acme\",domain:[\"$is_anytls_domain\"]}}"
                 else
                     is_anytls_tls="tls:{enabled:true,acme:{domain:[\"$is_anytls_domain\"]}}"
@@ -1782,7 +1791,7 @@ is_main_menu() {
         ;;
     5)
         ask list is_do_manage "启动 停止 重启"
-        manage $REPLY &
+        manage $REPLY 9>&- &
         msg "\n管理状态执行: $(_green $is_do_manage)\n"
         ;;
     6)
@@ -1842,7 +1851,7 @@ main() {
     a | add | gen | no-auto-tls)
         [[ $1 == 'gen' ]] && is_gen=1
         [[ $1 == 'no-auto-tls' ]] && is_no_auto_tls=1
-        if [[ ! $is_gen ]] && declare -F _cli_lock >/dev/null; then
+        if [[ ! $is_gen ]]; then
             _cli_lock || return 1
         fi
         add ${@:2}
@@ -1861,18 +1870,18 @@ main() {
         _try_enable_bbr
         ;;
     c | config | change)
-        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
+        _cli_lock || return 1
         change ${@:2}
         ;;
     # client | genc)
     #     create client $2
     #     ;;
     d | del | rm)
-        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
+        _cli_lock || return 1
         del $2
         ;;
     dd | ddel | fix | fix-all)
-        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
+        _cli_lock || return 1
         case $1 in
         fix)
             [[ $2 ]] && {
@@ -1887,17 +1896,21 @@ main() {
             is_batch_config_check=1
             is_acl_sync_defer=1
             is_acl_sync_needed=
+            local is_default_https_port=${is_https_port:-443} fix_check_err
             msg
             for v in $(ls $is_conf_dir | grep .json$ | sed '/dynamic-port-.*-link/d'); do
+                # 每轮清除上个配置遗留的协议状态变量, 防止跨配置串台
+                unset is_config_file is_config_name is_auto_get_config is_protocol port uuid password username ss_method ss_password door_port door_addr net_type net host path is_servername is_private_key is_public_key is_reality is_anytls_domain is_no_auto_tls is_add_public_key is_socks is_socks_user is_socks_pass is_tcp_http is_use_tls is_install_caddy is_new_protocol is_old_net old_host json_str is_new_json is_client_id_json is_stream is_tmp_https_port is_use_port is_use_uuid is_use_host is_use_path is_use_pass is_use_method is_use_door_addr is_use_door_port is_use_servername is_use_socks_user is_use_socks_pass
+                is_https_port=$is_default_https_port
                 msg "fix: $v"
                 change $v full
             done
             unset is_batch_config_check
-            if ! "$is_core_bin" check -c "$is_config_json" -C "$is_conf_dir" &>/dev/null; then
+            if ! fix_check_err=$("$is_core_bin" check -c "$is_config_json" -C "$is_conf_dir" 2>&1); then
                 is_acl_sync_defer=
                 is_acl_sync_needed=
                 is_dont_auto_exit=
-                err "批量修复后的完整配置校验失败, 未重启服务; 原配置备份位于 $is_core_dir/backups."
+                err "批量修复后的完整配置校验失败, 未重启服务; 原配置备份位于 $is_core_dir/backups.${fix_check_err:+ ($fix_check_err)}"
                 return 1
             fi
             _green "\nfix 完成.\n"
@@ -1928,11 +1941,11 @@ main() {
             ;;
         esac
         is_dont_auto_exit=
-        manage restart &
-        [[ $is_del_host ]] && manage restart caddy &
+        manage restart 9>&- &
+        [[ $is_del_host ]] && manage restart caddy 9>&- &
         ;;
     dns)
-        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
+        _cli_lock || return 1
         load dns.sh
         dns_set ${@:2}
         ;;
@@ -1942,15 +1955,15 @@ main() {
         warn "如果需要复制; 请把 *uuid, *password, *host, *key 的值改写, 以避免泄露."
         ;;
     fix-config.json)
-        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
+        _cli_lock || return 1
         create config.json
         ;;
     fix-caddyfile)
         if [[ $is_caddy ]]; then
-            declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
+            _cli_lock || return 1
             load caddy.sh
             caddy_config new || return 1
-            manage restart caddy &
+            manage restart caddy 9>&- &
             _green "\nfix 完成.\n"
         else
             err "无法执行此操作"
@@ -1964,11 +1977,13 @@ main() {
         msg $ip
         ;;
     in | import)
-        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
+        _cli_lock || return 1
         load import.sh
         ;;
     log)
-        [[ $2 ]] && declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
+        if [[ $2 ]]; then
+            _cli_lock || return 1
+        fi
         load log.sh
         log_set $2
         ;;
@@ -1983,11 +1998,11 @@ main() {
         url_qr $@
         ;;
     un | uninstall)
-        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
+        _cli_lock || return 1
         uninstall
         ;;
     u | up | update | U | update.sh)
-        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
+        _cli_lock || return 1
         is_update_name=$2
         is_update_ver=$3
         [[ ! $is_update_name ]] && is_update_name=core
@@ -2007,13 +2022,13 @@ main() {
         ;;
     start | stop | r | restart)
         [[ $2 && $2 != 'caddy' && $2 != 'audit' && $2 != "$is_audit_name" ]] && err "无法识别 ($2), 请使用: $is_core $1 [caddy | audit]"
-        manage $1 $2 &
+        manage $1 $2 9>&- &
         ;;
     t | test)
         get test-run
         ;;
     reinstall)
-        declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
+        _cli_lock || return 1
         get $1
         ;;
     get-port)
@@ -2036,7 +2051,7 @@ main() {
         change test $1
         if [[ $is_change_id ]]; then
             unset is_try_change
-            declare -F _cli_lock >/dev/null && { _cli_lock || return 1; }
+            _cli_lock || return 1
             [[ $2 ]] && {
                 change $2 $1 ${@:3}
             } || {

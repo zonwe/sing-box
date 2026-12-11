@@ -39,53 +39,43 @@ caddy_config() {
             "import $is_caddy_dir/sites/*.conf"
         content=${content%$'\n'}
         ;;
-    *ws* | *http*)
+    *ws* | *http* | *h2* | *grpc*)
         if [[ $path && $path =~ $bad_chars ]] || [[ $port =~ $bad_chars || $is_https_port =~ $bad_chars ]]; then
             err "无效的 Caddy 反向代理参数."
             return 1
         fi
         target=$is_caddy_site_file
         ensure_add=1
-        printf -v content '%s\n' \
-            "" \
-            "${host}:${is_https_port} {" \
-            "    reverse_proxy ${path} 127.0.0.1:${port}" \
-            "    import ${is_caddy_site_file}.add" \
-            "}"
-        content=${content%$'\n'}
-        ;;
-    *h2*)
-        if [[ $path && $path =~ $bad_chars ]] || [[ $port =~ $bad_chars || $is_https_port =~ $bad_chars ]]; then
-            err "无效的 Caddy 反向代理参数."
-            return 1
-        fi
-        target=$is_caddy_site_file
-        ensure_add=1
-        printf -v content '%s\n' \
-            "" \
-            "${host}:${is_https_port} {" \
-            "    reverse_proxy ${path} h2c://127.0.0.1:${port} {" \
-            "        transport http {" \
-            $'\t\t\ttls_insecure_skip_verify' \
-            $'\t\t}' \
-            "    }" \
-            "    import ${is_caddy_site_file}.add" \
-            "}"
-        content=${content%$'\n'}
-        ;;
-    *grpc*)
-        if [[ $path && $path =~ $bad_chars ]] || [[ $port =~ $bad_chars || $is_https_port =~ $bad_chars ]]; then
-            err "无效的 Caddy 反向代理参数."
-            return 1
-        fi
-        target=$is_caddy_site_file
-        ensure_add=1
-        printf -v content '%s\n' \
-            "" \
-            "${host}:${is_https_port} {" \
-            "    reverse_proxy /${path}/* h2c://127.0.0.1:${port}" \
-            "    import ${is_caddy_site_file}.add" \
-            "}"
+        case $action in
+        *ws* | *http*)
+            printf -v content '%s\n' \
+                "" \
+                "${host}:${is_https_port} {" \
+                "    reverse_proxy ${path} 127.0.0.1:${port}" \
+                "    import ${is_caddy_site_file}.add" \
+                "}"
+            ;;
+        *h2*)
+            printf -v content '%s\n' \
+                "" \
+                "${host}:${is_https_port} {" \
+                "    reverse_proxy ${path} h2c://127.0.0.1:${port} {" \
+                "        transport http {" \
+                $'\t\t\ttls_insecure_skip_verify' \
+                $'\t\t}' \
+                "    }" \
+                "    import ${is_caddy_site_file}.add" \
+                "}"
+            ;;
+        *grpc*)
+            printf -v content '%s\n' \
+                "" \
+                "${host}:${is_https_port} {" \
+                "    reverse_proxy /${path}/* h2c://127.0.0.1:${port}" \
+                "    import ${is_caddy_site_file}.add" \
+                "}"
+            ;;
+        esac
         content=${content%$'\n'}
         ;;
     proxy)
@@ -153,7 +143,11 @@ caddy_config() {
         tmp_file=
         replaced=1
         if [[ -n $is_caddy_bin && -x $is_caddy_bin && -f $is_caddyfile ]]; then
-            "$is_caddy_bin" validate --config "$is_caddyfile" --adapter caddyfile &>/dev/null || exit 2
+            local validate_err
+            if ! validate_err=$("$is_caddy_bin" validate --config "$is_caddyfile" --adapter caddyfile 2>&1); then
+                printf '%s\n' "$validate_err" >&2
+                exit 2
+            fi
         fi
         exit 0
     ); then

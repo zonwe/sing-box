@@ -31,7 +31,7 @@ validate_archive() {
     done <<<"$listing"
     listing=$(tar tvzf "$archive") || return 1
     # Release packages contain ordinary files/directories, never links outside the stage.
-    [[ ! $(grep -E '^[lh]' <<<"$listing") ]]
+    ! grep -qE '^[lh]' <<<"$listing"
 }
 
 validate_scripts() {
@@ -62,7 +62,7 @@ update_service_running() {
 }
 
 update_service_restart() {
-    local service=$1 attempt listen port
+    local service=$1 attempt listen port max_attempts=5 inactive_streak=0
     if [[ $is_systemd ]]; then
         systemctl restart "$service" || return 1
     elif [[ $is_openrc ]]; then
@@ -70,14 +70,28 @@ update_service_restart() {
     else
         return 1
     fi
-    for attempt in 1 2 3 4 5; do
+    if [[ $service == "$is_audit_name" ]]; then
+        max_attempts=${is_audit_ready_timeout:-60}
+        [[ $max_attempts =~ ^[0-9]+$ && $max_attempts -ge 1 ]] || max_attempts=60
+        listen=$(jq -r '.listen // empty' "$is_audit_config" 2>/dev/null)
+        port=$(jq -r '.port // empty' "$is_audit_config" 2>/dev/null)
+        [[ $listen && $port ]] || return 1
+        [[ $listen == 0.0.0.0 ]] && listen=127.0.0.1
+    fi
+    for ((attempt = 1; attempt <= max_attempts; attempt++)); do
         sleep 1
-        update_service_running "$service" || continue
+        if ! update_service_running "$service"; then
+            inactive_streak=$((inactive_streak + 1))
+            ((inactive_streak >= 5)) && return 1
+            continue
+        fi
+        inactive_streak=0
         if [[ $service == "$is_audit_name" ]]; then
-            listen=$(jq -r '.listen' "$is_audit_config")
-            port=$(jq -r '.port' "$is_audit_config")
-            [[ $listen == 0.0.0.0 ]] && listen=127.0.0.1
-            _wget --no-proxy -qO- -t 1 -T 2 "http://$listen:$port/api/health" | jq -e '.ok == true' &>/dev/null || continue
+            (
+                # 清除代理环境变量而非依赖 --no-proxy, 兼容 Alpine BusyBox wget.
+                unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+                _wget -qO- -t 1 -T 2 "http://$listen:$port/api/health" 2>/dev/null
+            ) | jq -e '.ok == true' &>/dev/null || continue
         fi
         return 0
     done
@@ -181,19 +195,25 @@ download() {
         mkdir "$tmpdir/package" || exit 1
         if [[ $component == core ]]; then
             tar zxf "$tmpfile" --strip-components 1 -C "$tmpdir/package" || exit 1
+            local check_err
             staged=$tmpdir/package/$is_core
-            [[ -f $staged && ! -L $staged ]] && chmod +x "$staged" && "$staged" version &>/dev/null || exit 1
-            "$staged" check -c "$is_config_json" -C "$is_conf_dir" &>/dev/null || { err "新核心不接受当前配置, 已保留原版本."; exit 1; }
+            [[ -f $staged ]] && chmod +x "$staged" && "$staged" version &>/dev/null || exit 1
+            if ! check_err=$("$staged" check -c "$is_config_json" -C "$is_conf_dir" 2>&1); then
+                err "新核心不接受当前配置, 已保留原版本.${check_err:+ ($check_err)}"
+                exit 1
+            fi
         else
             tar zxf "$tmpfile" -C "$tmpdir/package" || exit 1
             if [[ $component == sh ]]; then
                 staged=$tmpdir/package
                 validate_scripts "$staged" || { err "脚本包校验失败, 已保留原版本."; exit 1; }
             else
+                local validate_err
                 staged=$tmpdir/package/caddy
-                [[ -f $staged && ! -L $staged ]] && chmod +x "$staged" && "$staged" version &>/dev/null || exit 1
-                if [[ -f $is_caddyfile ]]; then
-                    "$staged" validate --config "$is_caddyfile" --adapter caddyfile &>/dev/null || exit 1
+                [[ -f $staged ]] && chmod +x "$staged" && "$staged" version &>/dev/null || exit 1
+                if [[ -f $is_caddyfile ]] && ! validate_err=$("$staged" validate --config "$is_caddyfile" --adapter caddyfile 2>&1); then
+                    err "新版本 Caddy 不接受当前配置, 已保留原版本.${validate_err:+ ($validate_err)}"
+                    exit 1
                 fi
             fi
         fi

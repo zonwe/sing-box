@@ -47,7 +47,7 @@ log_set() {
             ;;
         esac
 
-        manage restart &
+        manage restart 9>&- &
         [[ $is_log_level_use != 'del' ]] && msg "\n已更新 Log 设定为: $(_green "$is_log_level_use")\n"
     else
         if [[ -f $log_dir/access.log ]]; then

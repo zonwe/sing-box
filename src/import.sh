@@ -82,7 +82,6 @@ if [[ ${is_list[@]} ]]; then
     msg "开始导入配置..."
     # 顺序在独立子 shell 中执行, 消除并发写竞态同时隔离各配置的全局状态
     is_acl_sync_defer=1
-    is_acl_sync_needed=
     is_import_any=0
     for i in "${is_list[@]}"; do
         ( in_conf "$i" )
@@ -90,11 +89,11 @@ if [[ ${is_list[@]} ]]; then
     done
     is_acl_sync_defer=
     is_dont_auto_exit=
-    manage restart &
+    manage restart 9>&- &
     [[ $is_import_any == 1 ]] && declare -F acl_sync_hook >/dev/null && acl_sync_hook
-    [[ $is_xray_in ]] && xray restart &
-    [[ $is_v2ray_in ]] && v2ray restart &
-    [[ ${is_list[@],,} =~ "tls" && $is_caddy ]] && manage restart caddy &
+    [[ $is_xray_in ]] && xray restart 9>&- &
+    [[ $is_v2ray_in ]] && v2ray restart 9>&- &
+    [[ ${is_list[@],,} =~ "tls" && $is_caddy ]] && manage restart caddy 9>&- &
 
 else
     err "没有找到可导入的配置..."
