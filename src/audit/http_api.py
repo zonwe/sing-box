@@ -41,7 +41,6 @@ AUTH_RATE_LIMIT_MAX_FAILURES = 10
 AUTH_RATE_LIMIT_WINDOW = 60.0
 AUTH_RATE_LIMIT_LOCKOUT = 60.0
 AUTH_RATE_LIMIT_MAX_CLIENTS = 4096
-AUTH_RATE_LIMIT_PRUNE_INTERVAL = 5.0
 STORE_BUSY_RETRY_AFTER = 3
 OVERLOAD_RETRY_AFTER = 2
 HISTORICAL_CUSTOM_MARGIN = 300
@@ -168,7 +167,7 @@ class ResponseCache:
         self.max_entries = max(1, int(max_entries))
         self.max_bytes = max(1024, int(max_bytes))
         self.lock = threading.Lock()
-        # {key: (stored_mono, entry_ttl, data_version, body, gzip_body, etag, size_bytes)}
+        # {key: (stored_mono, entry_ttl, body, gzip_body, etag, size_bytes)}
         self.entries = collections.OrderedDict()
         self._total_bytes = 0
         self._purge_version = None
@@ -185,43 +184,46 @@ class ResponseCache:
     def _remove_locked(self, key):
         entry = self.entries.pop(key, None)
         if entry is not None:
-            self._total_bytes -= entry[6]
+            self._total_bytes -= entry[5]
 
-    def _put_entry_locked(self, key, body, gzip_body, etag, entry_ttl, data_version):
+    def _get_locked(self, key, now):
+        entry = self.entries.get(key)
+        if entry is None:
+            return None
+        stored, entry_ttl, body, gzip_body, etag, _size = entry
+        if now - stored >= entry_ttl:
+            self._remove_locked(key)
+            return None
+        self.entries.move_to_end(key)
+        return body, gzip_body, etag
+
+    def _put_entry_locked(self, key, body, gzip_body, etag, entry_ttl):
         size_bytes = len(body) + (len(gzip_body) if gzip_body is not None else 0)
         self._remove_locked(key)
         if size_bytes > self.max_bytes:
             return
-        self.entries[key] = (time.monotonic(), entry_ttl, data_version, body, gzip_body, etag, size_bytes)
+        self.entries[key] = (time.monotonic(), entry_ttl, body, gzip_body, etag, size_bytes)
         self._total_bytes += size_bytes
         self.entries.move_to_end(key)
         while len(self.entries) > self.max_entries or (len(self.entries) > 1 and self._total_bytes > self.max_bytes):
             _old_key, old_entry = self.entries.popitem(last=False)
-            self._total_bytes -= old_entry[6]
+            self._total_bytes -= old_entry[5]
 
     def get_entry(self, key, purge_version=None):
-        """返回 (body, gzip_body, etag, data_version)，未命中或过期返回 None。"""
+        """返回 (body, gzip_body, etag)，未命中或过期返回 None。"""
         if self.ttl <= 0:
             return None
         now = time.monotonic()
         with self.lock:
             self._sync_purge_version_locked(purge_version)
-            entry = self.entries.get(key)
-            if entry is None:
-                return None
-            stored, entry_ttl, data_version, body, gzip_body, etag, _size = entry
-            if now - stored >= entry_ttl:
-                self._remove_locked(key)
-                return None
-            self.entries.move_to_end(key)
-            return body, gzip_body, etag, data_version
+            return self._get_locked(key, now)
 
     def get(self, key):
         """保留原有 bytes | None 契约。"""
         entry = self.get_entry(key)
         return entry[0] if entry is not None else None
 
-    def put(self, key, body, ttl=None, data_version=None, purge_version=None, gzip_body=None, etag=None):
+    def put(self, key, body, ttl=None, purge_version=None, gzip_body=None, etag=None):
         if self.ttl <= 0:
             return
         entry_ttl = self.ttl if ttl is None else max(0.0, float(ttl))
@@ -229,22 +231,25 @@ class ResponseCache:
             return
         if etag is None:
             etag = _make_weak_etag(body)
-        if gzip_body is None and len(body) >= GZIP_MIN_BYTES:
+        if gzip_body is None:
             gzip_body = _compress_if_needed(body)
         with self.lock:
             self._sync_purge_version_locked(purge_version)
-            self._put_entry_locked(key, body, gzip_body, etag, entry_ttl, data_version)
+            self._put_entry_locked(key, body, gzip_body, etag, entry_ttl)
 
     # 兼容 set(key, bytes) 调用契约。
     set = put
 
-    def get_or_compute(self, key, compute_fn, ttl=None, data_version_fn=None, purge_version_fn=None):
+    def _pack_value(self, body, compress=True, compute_etag=True):
+        gzip_body = _compress_if_needed(body) if compress else None
+        etag = _make_weak_etag(body) if compute_etag else None
+        return body, gzip_body, etag
+
+    def get_or_compute(self, key, compute_fn, ttl=None, purge_version_fn=None, compress=True, compute_etag=True):
         """命中缓存直接返回；未命中时按 key 做 single-flight 合并，防止惊群。"""
         if self.ttl <= 0:
             body = compute_fn()
-            if body is None:
-                return None
-            return body, _compress_if_needed(body), _make_weak_etag(body)
+            return None if body is None else self._pack_value(body, compress=compress, compute_etag=compute_etag)
 
         purge_ver = purge_version_fn() if purge_version_fn else None
         entry_ttl = self.ttl if ttl is None else max(0.0, float(ttl))
@@ -253,13 +258,9 @@ class ResponseCache:
         now = time.monotonic()
         with self.lock:
             self._sync_purge_version_locked(purge_ver)
-            entry = self.entries.get(key)
-            if entry is not None:
-                stored, cached_ttl, _dv, body, gzip_body, etag, _size = entry
-                if now - stored < cached_ttl:
-                    self.entries.move_to_end(key)
-                    return body, gzip_body, etag
-                self._remove_locked(key)
+            cached = self._get_locked(key, now)
+            if cached is not None:
+                return cached
             waiter = self._inflight.get(key)
             if waiter is None:
                 waiter = threading.Event()
@@ -270,25 +271,21 @@ class ResponseCache:
             waiter.wait(timeout=SINGLE_FLIGHT_WAIT)
             cached = self.get_entry(key, purge_version=purge_version_fn() if purge_version_fn else None)
             if cached is not None:
-                return cached[0], cached[1], cached[2]
+                return cached
             body = compute_fn()
-            if body is None:
-                return None
-            return body, _compress_if_needed(body), _make_weak_etag(body)
+            return None if body is None else self._pack_value(body, compress=compress, compute_etag=compute_etag)
 
         try:
             body = compute_fn()
             if body is None:
                 return None
-            etag = _make_weak_etag(body)
-            gzip_body = _compress_if_needed(body)
-            data_ver = data_version_fn() if data_version_fn else None
+            packed = self._pack_value(body, compress=compress, compute_etag=compute_etag)
             post_purge_ver = purge_version_fn() if purge_version_fn else purge_ver
             if entry_ttl > 0:
                 with self.lock:
                     self._sync_purge_version_locked(post_purge_ver)
-                    self._put_entry_locked(key, body, gzip_body, etag, entry_ttl, data_ver)
-            return body, gzip_body, etag
+                    self._put_entry_locked(key, packed[0], packed[1], packed[2], entry_ttl)
+            return packed
         finally:
             with self.lock:
                 self._inflight.pop(key, None)
@@ -312,22 +309,17 @@ class AuthRateLimiter:
         self.lock = threading.Lock()
         # {ip: {"failures": deque[monotonic_ts], "blocked_until": float}}
         self.clients = collections.OrderedDict()
-        self._last_prune = 0.0
 
-    def _prune(self, now, target_size=None, force_sweep=False):
-        if target_size is None:
-            target_size = self.max_clients
-        if force_sweep or (now - self._last_prune >= AUTH_RATE_LIMIT_PRUNE_INTERVAL):
-            self._last_prune = now
-            expired = []
-            for ip, state in self.clients.items():
-                failures = state["failures"]
-                while failures and now - failures[0] > self.window_seconds:
-                    failures.popleft()
-                if not failures and state["blocked_until"] <= now:
-                    expired.append(ip)
-            for ip in expired:
-                del self.clients[ip]
+    def _prune(self, now, target_size):
+        expired = []
+        for ip, state in self.clients.items():
+            failures = state["failures"]
+            while failures and now - failures[0] > self.window_seconds:
+                failures.popleft()
+            if not failures and state["blocked_until"] <= now:
+                expired.append(ip)
+        for ip in expired:
+            del self.clients[ip]
         if len(self.clients) > target_size:
             # 优先淘汰最旧的未封禁条目，防止攻击者用新 IP 挤掉自己的封禁记录。
             unblocked = []
@@ -437,7 +429,7 @@ class _DeadlineReader:
         if remaining <= 0:
             raise socket.timeout("request read deadline exceeded")
         if self._sock is not None:
-            self._sock.settimeout(min(remaining, REQUEST_READ_DEADLINE))
+            self._sock.settimeout(remaining)
 
     def readline(self, size=-1):
         self._update_timeout()
@@ -478,6 +470,9 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         self._active_lock = threading.Lock()
         self._active_connections = 0
         self.trusted_proxy_networks = ()
+        self.auth_limiter = AuthRateLimiter()
+        self.static_cache = {}
+        self.static_cache_lock = threading.Lock()
         super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
 
     def is_high_load(self):
@@ -527,31 +522,34 @@ class AuditHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = CLIENT_IDLE_TIMEOUT
 
+    def setup(self):
+        super().setup()
+        self._requests_handled = 0
+        self.response_started = False
+
     def log_message(self, message, *args):
         return
 
     def _wait_keepalive_idle(self):
         """等待后续 keep-alive 请求首字节（最长 CLIENT_IDLE_TIMEOUT），随后切入 10s 读截止。"""
-        if getattr(self, "_requests_handled", 0) == 0:
+        if self._requests_handled == 0:
             return True
-        sock = getattr(self, "connection", None)
-        if sock is None:
-            return True
+        if self.connection is None:
+            return False
         try:
-            ready, _, _ = select.select([sock], [], [], self.timeout)
+            ready, _, _ = select.select([self.connection], [], [], self.timeout)
             return bool(ready)
-        except (OSError, ValueError, TypeError):
-            return True
+        except (OSError, ValueError):
+            return False
 
     def handle_one_request(self):
-        self._requests_handled = getattr(self, "_requests_handled", 0)
         if not self._wait_keepalive_idle():
             self.close_connection = True
             return
         raw_rfile = self.rfile
         deadline = time.monotonic() + REQUEST_READ_DEADLINE
         self._request_deadline = deadline
-        sock = getattr(self, "connection", None)
+        sock = self.connection
         try:
             if sock is not None:
                 sock.settimeout(REQUEST_READ_DEADLINE)
@@ -569,7 +567,7 @@ class AuditHandler(BaseHTTPRequestHandler):
                 return
             if not self.parse_request():
                 return
-            if hasattr(self.server, "is_high_load") and self.server.is_high_load():
+            if self.server.is_high_load():
                 self.close_connection = True
             mname = "do_" + self.command
             if not hasattr(self, mname):
@@ -593,13 +591,12 @@ class AuditHandler(BaseHTTPRequestHandler):
 
     def _client_ip(self):
         remote_ip = self.client_address[0] if self.client_address else ""
-        trusted = getattr(self.server, "trusted_proxy_networks", ())
-        return resolve_client_ip(remote_ip, self.headers.get("X-Forwarded-For", ""), trusted)
+        return resolve_client_ip(remote_ip, self.headers.get("X-Forwarded-For", ""), self.server.trusted_proxy_networks)
 
     def _internal_error(self, error):
         sys.stderr.write("请求处理失败: {}: {}\n".format(type(error).__name__, error))
         traceback.print_exc()
-        if getattr(self, "response_started", False):
+        if self.response_started:
             self.close_connection = True
             return
         try:
@@ -612,7 +609,7 @@ class AuditHandler(BaseHTTPRequestHandler):
         started = time.monotonic()
         try:
             handler()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        except (socket.timeout, TimeoutError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
         except Exception as error:
             self._internal_error(error)
@@ -621,8 +618,7 @@ class AuditHandler(BaseHTTPRequestHandler):
             self._report_slow_request(time.monotonic() - started)
 
     def _report_slow_request(self, elapsed):
-        threshold = getattr(self.server, "slow_request_seconds", SLOW_REQUEST_SECONDS)
-        if elapsed >= threshold:
+        if elapsed >= SLOW_REQUEST_SECONDS:
             path_text = str(self.path or "")
             if len(path_text) > 512:
                 path_text = path_text[:512] + "..."
@@ -644,12 +640,19 @@ class AuditHandler(BaseHTTPRequestHandler):
         super().end_headers()
 
     def _restore_write_timeout(self):
-        sock = getattr(self, "connection", None)
-        if sock is not None:
+        if self.connection is not None:
             try:
-                sock.settimeout(self.timeout)
+                self.connection.settimeout(self.timeout)
             except OSError:
                 pass
+
+    def _send_not_modified(self, etag, cache_control):
+        self.send_response(HTTPStatus.NOT_MODIFIED)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _json(self, payload, status=200, extra_headers=None):
         self._send_json(
@@ -661,12 +664,7 @@ class AuditHandler(BaseHTTPRequestHandler):
     def _send_json(self, body, status=200, extra_headers=None, gzip_body=None, etag=None, cache_control="no-store"):
         self._restore_write_timeout()
         if etag and status == 200 and _etag_matches(self.headers.get("If-None-Match", ""), etag):
-            self.send_response(HTTPStatus.NOT_MODIFIED)
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", cache_control)
-            self.send_header("Vary", "Accept-Encoding")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self._send_not_modified(etag, cache_control)
             return
         wants_gzip = len(body) >= GZIP_MIN_BYTES and _accepts_gzip(self.headers.get("Accept-Encoding", ""))
         if wants_gzip:
@@ -699,32 +697,31 @@ class AuditHandler(BaseHTTPRequestHandler):
         )
 
     def _authorized(self):
-        expected = self.server.web_token
-        if not expected:
-            return False
         supplied = self.headers.get("Authorization", "")
-        if supplied.startswith("Bearer "):
-            supplied = supplied[7:]
-        else:
-            supplied = ""
-        return _compare_token(supplied, expected)
+        supplied = supplied[7:] if supplied.startswith("Bearer ") else ""
+        return _compare_token(supplied, self.server.web_token)
+
+    def _authenticate_token(self, supplied, include_ok=False):
+        limiter = self.server.auth_limiter
+        client_ip = self._client_ip()
+        retry_after = limiter.retry_after(client_ip)
+        if retry_after > 0:
+            self._send_rate_limited(retry_after, include_ok=include_ok)
+            return False
+        if _compare_token(supplied, self.server.web_token):
+            limiter.record_success(client_ip)
+            return True
+        limiter.record_failure(client_ip)
+        payload = {"error": "unauthorized", "message": "访问令牌无效"}
+        if include_ok:
+            payload = {"ok": False, "message": "访问令牌无效"}
+        self._json(payload, HTTPStatus.UNAUTHORIZED)
+        return False
 
     def _require_auth(self):
-        limiter = getattr(self.server, "auth_limiter", None)
-        client_ip = self._client_ip()
-        if limiter is not None:
-            retry_after = limiter.retry_after(client_ip)
-            if retry_after > 0:
-                self._send_rate_limited(retry_after)
-                return False
-        if self._authorized():
-            if limiter is not None:
-                limiter.record_success(client_ip)
-            return True
-        if limiter is not None:
-            limiter.record_failure(client_ip)
-        self._json({"error": "unauthorized", "message": "访问令牌无效"}, HTTPStatus.UNAUTHORIZED)
-        return False
+        supplied = self.headers.get("Authorization", "")
+        supplied = supplied[7:] if supplied.startswith("Bearer ") else ""
+        return self._authenticate_token(supplied, include_ok=False)
 
     def do_GET(self):
         self._run_request(self._do_get)
@@ -754,20 +751,18 @@ class AuditHandler(BaseHTTPRequestHandler):
     def _load_static_asset(self, full_path):
         info = os.stat(full_path)
         signature = (info.st_mtime_ns, info.st_size)
-        cache = getattr(self.server, "static_cache", None)
-        cache_lock = getattr(self.server, "static_cache_lock", None)
-        if cache is not None and cache_lock is not None:
-            with cache_lock:
-                cached = cache.get(full_path)
-                if cached and cached[0] == signature:
-                    return cached[1], cached[2], cached[3]
+        cache = self.server.static_cache
+        cache_lock = self.server.static_cache_lock
+        with cache_lock:
+            cached = cache.get(full_path)
+            if cached and cached[0] == signature:
+                return cached[1], cached[2], cached[3]
         with open(full_path, "rb") as handle:
             body = handle.read()
         etag = '"{}"'.format(hashlib.sha256(body).hexdigest()[:16])
         gzip_body = gzip.compress(body, compresslevel=GZIP_COMPRESS_LEVEL) if len(body) >= GZIP_MIN_BYTES else None
-        if cache is not None and cache_lock is not None:
-            with cache_lock:
-                cache[full_path] = (signature, etag, body, gzip_body)
+        with cache_lock:
+            cache[full_path] = (signature, etag, body, gzip_body)
         return etag, body, gzip_body
 
     def _serve_static(self, path):
@@ -785,12 +780,7 @@ class AuditHandler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         if _etag_matches(self.headers.get("If-None-Match", ""), etag):
-            self.send_response(HTTPStatus.NOT_MODIFIED)
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Vary", "Accept-Encoding")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self._send_not_modified(etag, "no-cache")
             return
         use_gzip = gzip_body is not None and _accepts_gzip(self.headers.get("Accept-Encoding", ""))
         wire_body = gzip_body if use_gzip else body
@@ -849,22 +839,10 @@ class AuditHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._json({"ok": False, "message": "请求格式无效"}, HTTPStatus.BAD_REQUEST)
             return
-        client_ip = self._client_ip()
-        limiter = getattr(self.server, "auth_limiter", None)
-        if limiter is not None:
-            retry_after = limiter.retry_after(client_ip)
-            if retry_after > 0:
-                self._send_rate_limited(retry_after, include_ok=True)
-                return
         token_value = payload.get("token")
         supplied = str(token_value) if token_value is not None else ""
-        if not self.server.web_token or not _compare_token(supplied, self.server.web_token):
-            if limiter is not None:
-                limiter.record_failure(client_ip)
-            self._json({"ok": False, "message": "访问令牌无效"}, HTTPStatus.UNAUTHORIZED)
+        if not self._authenticate_token(supplied, include_ok=True):
             return
-        if limiter is not None:
-            limiter.record_success(client_ip)
         self._json({"ok": True})
 
     def _handle_api(self, parsed):
@@ -876,10 +854,11 @@ class AuditHandler(BaseHTTPRequestHandler):
         start = params.get("start", [None])[0]
         end = params.get("end", [None])[0]
         try:
-            _since, until = self.server.store.time_window(range_name, start, end)
+            window = self.server.store.time_window(range_name, start, end)
         except ValueError as error:
             self._json({"error": "invalid_time_range", "message": str(error)}, HTTPStatus.BAD_REQUEST)
             return
+        _since, until = window
         is_cacheable = parsed.path in CACHEABLE_API_PATHS
         try:
             if is_cacheable:
@@ -887,30 +866,32 @@ class AuditHandler(BaseHTTPRequestHandler):
                 cache_key = _canonical_cache_key(parsed.path, params, range_name)
                 entry_ttl = _tiered_ttl(cache.ttl, range_name, start, end, until, time.time())
                 store = self.server.store
+                is_summary = parsed.path == "/api/summary"
 
                 def compute_body():
-                    payload = self._dispatch_api(parsed, params, range_name, start, end)
+                    payload = self._dispatch_api(parsed, params, range_name, start, end, window=window)
                     if payload is None:
                         return None
-                    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    # /api/summary 在响应时动态追加 collector 状态，仅缓存去掉末尾 } 的前缀，避免二次编解码。
+                    return raw[:-1] if is_summary and raw.endswith(b"}") else raw
 
                 result = cache.get_or_compute(
                     cache_key,
                     compute_body,
                     ttl=entry_ttl,
-                    data_version_fn=lambda: getattr(store, "data_version", None),
-                    purge_version_fn=lambda: getattr(store, "purge_version", None),
+                    purge_version_fn=lambda: store.purge_version,
+                    compress=not is_summary,
+                    compute_etag=not is_summary,
                 )
                 if result is None:
                     return
                 body, gzip_body, etag = result
-                if parsed.path == "/api/summary":
-                    # 仅缓存不含 collector 的摘要数据，每次响应动态注入实时采集状态再算弱 ETag，
-                    # 避免分层 TTL（最长 60s/300s）内误报旧的 connected 状态或返回错误的 304。
-                    summary_payload = json.loads(body.decode("utf-8"))
-                    summary_payload["collector"] = self.server.collector.status()
-                    body = json.dumps(summary_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                    gzip_body = None
+                if is_summary:
+                    collector_bytes = json.dumps(
+                        self.server.collector.status(), ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")
+                    body = body + b',"collector":' + collector_bytes + b"}"
                     etag = _make_weak_etag(body)
                 self._send_json(
                     body,
@@ -919,7 +900,7 @@ class AuditHandler(BaseHTTPRequestHandler):
                     cache_control="no-cache, private",
                 )
                 return
-            payload = self._dispatch_api(parsed, params, range_name, start, end)
+            payload = self._dispatch_api(parsed, params, range_name, start, end, window=window)
         except StoreBusy as error:
             self._json(
                 {"error": "busy", "message": str(error)},
@@ -932,35 +913,35 @@ class AuditHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self._send_json(body)
 
-    def _dispatch_api(self, parsed, params, range_name, start, end):
+    def _dispatch_api(self, parsed, params, range_name, start, end, window=None):
         store = self.server.store
         if parsed.path == "/api/summary":
             # collector 状态由 _handle_api 在缓存命中后实时注入，避免被 ResponseCache 固化。
-            return store.summary(range_name, start, end)
+            return store.summary(range_name, start, end, window=window)
         if parsed.path == "/api/timeseries":
-            return store.timeseries(range_name, params.get("bucket", [None])[0], start, end)
+            return store.timeseries(range_name, params.get("bucket", [None])[0], start, end, window=window)
         if parsed.path == "/api/activity":
-            return store.activity(range_name, params.get("timezone_offset", [0])[0], start, end)
+            return store.activity(range_name, params.get("timezone_offset", [0])[0], start, end, window=window)
         if parsed.path == "/api/top-destinations":
-            return {"items": store.top_destinations(range_name, params.get("limit", [8])[0], start, end)}
+            return {"items": store.top_destinations(range_name, params.get("limit", [8])[0], start, end, window=window)}
         if parsed.path == "/api/traffic-flow":
-            return store.traffic_flow(range_name, params.get("limit", [12])[0], start, end)
+            return store.traffic_flow(range_name, params.get("limit", [12])[0], start, end, window=window)
         if parsed.path == "/api/options":
-            return store.options(range_name, start, end)
+            return store.options(range_name, start, end, window=window)
         if parsed.path == "/api/client-usage":
-            return store.client_usage(params)
+            return store.client_usage(params, window=window)
         if parsed.path == "/api/config-usage":
-            return store.config_usage(params)
+            return store.config_usage(params, window=window)
         if parsed.path == "/api/connections":
-            return store.connections(params)
+            return store.connections(params, window=window)
         if parsed.path == "/api/usage-export":
-            self._export(params, usage=True)
+            self._export(params, usage=True, window=window)
             return None
         if parsed.path == "/api/config-usage-export":
-            self._export(params, config_usage=True)
+            self._export(params, config_usage=True, window=window)
             return None
         if parsed.path == "/api/export":
-            self._export(params)
+            self._export(params, window=window)
             return None
         self._json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
         return None
@@ -973,7 +954,7 @@ class AuditHandler(BaseHTTPRequestHandler):
         else:
             self.wfile.write(data)
 
-    def _export(self, params, usage=False, config_usage=False):
+    def _export(self, params, usage=False, config_usage=False, window=None):
         export_format = params.get("format", ["csv"])[0].lower()
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         name_part = "config-usage" if config_usage else ("usage" if usage else "connections")
@@ -988,7 +969,7 @@ class AuditHandler(BaseHTTPRequestHandler):
             return
         self._restore_write_timeout()
         chunks = self.server.store.iter_export_chunks(
-            params, export_format, usage=usage, config_usage=config_usage
+            params, export_format, usage=usage, config_usage=config_usage, window=window
         )
         # 先拉取首块，若首批即遇 StoreBusy 可干净返回 JSON 503，不污染 HTTP 200 流。
         first_chunk = next(chunks, b"")

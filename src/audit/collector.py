@@ -9,11 +9,12 @@ import time
 import traceback
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import Request
 
 from store import (
     DEFAULT_IDLE_INTERVAL,
-    MAX_IDLE_INTERVAL,
+    IDLE_INTERVAL_BOUNDS,
+    POLL_INTERVAL_BOUNDS,
     SERVICE_VERSION,
     as_int,
     clamp,
@@ -53,16 +54,7 @@ def _read_response_limited(response, limit):
     chunks = []
     total = 0
     while True:
-        try:
-            chunk = response.read(_READ_CHUNK_BYTES)
-        except TypeError:
-            # 兼容仅实现无参 read() 的测试桩（如 FakeClashResponse）。
-            if chunks:
-                raise
-            data = response.read()
-            if len(data) > limit:
-                raise ValueError("sing-box API 响应体超过上限 ({} 字节)".format(limit))
-            return data
+        chunk = response.read(_READ_CHUNK_BYTES)
         if not chunk:
             break
         total += len(chunk)
@@ -73,20 +65,23 @@ def _read_response_limited(response, limit):
 
 
 def _sanitize_connections(raw_connections):
-    """校验并过滤连接快照：跳过非 dict 元素与非 dict 的 metadata。"""
+    """校验并过滤连接快照：跳过非 dict 元素与非 dict 的 metadata（全合法时零拷贝）。"""
     if raw_connections is None:
         return []
     if not isinstance(raw_connections, list):
         raise RuntimeError("sing-box API 返回了无效连接列表")
-    cleaned = []
-    for item in raw_connections:
-        if not isinstance(item, dict):
-            continue
-        metadata = item.get("metadata")
-        if metadata is not None and not isinstance(metadata, dict):
-            continue
-        cleaned.append(item)
-    return cleaned
+    cleaned = None
+    for idx, item in enumerate(raw_connections):
+        valid = isinstance(item, dict)
+        if valid:
+            metadata = item.get("metadata")
+            valid = metadata is None or isinstance(metadata, dict)
+        if not valid:
+            if cleaned is None:
+                cleaned = list(raw_connections[:idx])
+        elif cleaned is not None:
+            cleaned.append(item)
+    return raw_connections if cleaned is None else cleaned
 
 
 class Collector:
@@ -101,13 +96,12 @@ class Collector:
         if parts.query:
             self._target = self._target + "?" + parts.query
         self.secret = secret
-        self.interval = clamp(as_int(interval, 1), 1, 60)
-        idle = clamp(as_int(idle_interval, DEFAULT_IDLE_INTERVAL), 0, MAX_IDLE_INTERVAL)
+        self.interval = clamp(as_int(interval, 1), *POLL_INTERVAL_BOUNDS)
+        idle = clamp(as_int(idle_interval, DEFAULT_IDLE_INTERVAL), *IDLE_INTERVAL_BOUNDS)
         self.idle_interval = max(idle, self.interval) if idle else 0
         self.idle = False
         self.resolver = resolver
-        self._default_opener = build_opener(ProxyHandler({}))
-        self.opener = self._default_opener
+        self.opener = None
         self._http_conn = None
         self._http_conn_lock = threading.Lock()
         self._traceback_times = {}
@@ -128,15 +122,9 @@ class Collector:
             self._http_conn = None
         if conn is None:
             return
-        sock = getattr(conn, "sock", None)
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
         try:
             conn.close()
-        except Exception:
+        except OSError:
             pass
 
     def _open_http_conn(self, timeout):
@@ -184,15 +172,12 @@ class Collector:
                 raw_len = response.getheader("Content-Length")
                 if raw_len is not None:
                     try:
-                        if int(raw_len.strip()) > MAX_SNAPSHOT_BYTES:
-                            self._close_http_conn()
-                            raise ValueError("sing-box API 响应体超过上限 ({} 字节)".format(MAX_SNAPSHOT_BYTES))
-                    except ValueError as err:
-                        if "响应体超过上限" in str(err):
-                            raise
+                        content_len = int(raw_len.strip())
+                    except ValueError:
+                        content_len = -1
+                    if content_len > MAX_SNAPSHOT_BYTES:
+                        raise ValueError("sing-box API 响应体超过上限 ({} 字节)".format(MAX_SNAPSHOT_BYTES))
                 if response.status != 200:
-                    # 读尽少量错误体或关闭连接，防止残留字节破坏 keep-alive 同步。
-                    self._close_http_conn()
                     raise RuntimeError("sing-box API 返回 HTTP {}".format(response.status))
                 body = _read_response_limited(response, MAX_SNAPSHOT_BYTES)
                 if response.will_close:
@@ -201,11 +186,10 @@ class Collector:
             except Exception:
                 self._close_http_conn()
                 raise
-        raise RuntimeError("sing-box API 请求失败")
 
     def _fetch_snapshot_bytes(self, headers, timeout):
         # 保留 self.opener 注入兼容（如测试替换 collector.opener = FakeOpener）。
-        if self.opener is not self._default_opener:
+        if self.opener is not None:
             request = Request(self.url, headers=headers)
             with self.opener.open(request, timeout=timeout) as response:
                 if response.status != 200:
@@ -218,10 +202,9 @@ class Collector:
         self._close_http_conn()
         if self.thread:
             self.thread.join(timeout=self.interval + 3)
-        flush_fn = getattr(self.store, "flush", None)
-        if callable(flush_fn):
+        if self.store is not None:
             try:
-                flush_fn()
+                self.store.flush()
             except sqlite3.Error as error:
                 sys.stderr.write("停止采集前刷盘失败: {}\n".format(error))
 
@@ -290,8 +273,6 @@ class Collector:
             try:
                 self._poll()
                 failures = 0
-                with self.lock:
-                    self.failures = 0
             except _EXPECTED_POLL_ERRORS as error:
                 failures += 1
                 with self.lock:

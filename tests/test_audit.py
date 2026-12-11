@@ -4,6 +4,7 @@ import http.client
 import io
 import json
 import os
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -503,7 +504,10 @@ class StoreTests(unittest.TestCase):
                    "protocol TEXT NOT NULL DEFAULT '', process TEXT NOT NULL DEFAULT '', outbound TEXT NOT NULL DEFAULT '', "
                    "chains TEXT NOT NULL DEFAULT '[]', rule TEXT NOT NULL DEFAULT '', upload INTEGER NOT NULL DEFAULT 0, "
                    "download INTEGER NOT NULL DEFAULT 0)")
-        db.execute("INSERT INTO connections (id, start_time, last_seen, status) VALUES ('legacy', 1, 2, 'closed')")
+        db.execute(
+            "INSERT INTO connections (id, start_time, last_seen, status, inbound) "
+            "VALUES ('legacy', 1, 2, 'closed', 'vless-443')"
+        )
         db.commit()
         db.close()
 
@@ -511,6 +515,10 @@ class StoreTests(unittest.TestCase):
         columns = {row[1] for row in self.store.db.execute("PRAGMA table_info(connections)")}
         self.assertIn("config_name", columns)
         self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM connections").fetchone()[0], 1)
+        self.assertEqual(
+            self.store.db.execute("SELECT config_name FROM connections WHERE id = 'legacy'").fetchone()[0],
+            "vless-443",
+        )
 
     def test_redundant_indexes_are_absent_and_dropped_on_migration(self):
         indexes = {
@@ -656,10 +664,10 @@ class FakeClashResponse:
     status = 200
 
     def __init__(self, payload):
-        self.body = json.dumps(payload).encode("utf-8")
+        self._buf = io.BytesIO(json.dumps(payload).encode("utf-8"))
 
-    def read(self):
-        return self.body
+    def read(self, size=-1):
+        return self._buf.read(size)
 
     def __enter__(self):
         return self
@@ -1147,6 +1155,26 @@ class HttpIntegrationTests(unittest.TestCase):
             decoded = json.loads(gzip.decompress(response.read()).decode("utf-8"))
             self.assertGreaterEqual(decoded["total"], 12)
 
+    def test_slow_post_body_timeout_closes_without_500_traceback(self):
+        port = self.server.server_address[1]
+        log = io.StringIO()
+        with mock.patch.object(audit._http_api_mod, "REQUEST_READ_DEADLINE", 0.15):
+            with mock.patch.object(audit.sys, "stderr", log):
+                sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+                try:
+                    sock.sendall(
+                        b"POST /api/auth HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Content-Length: 100\r\n\r\n"
+                        b"partial"
+                    )
+                    reply = sock.recv(1024)
+                finally:
+                    sock.close()
+        self.assertEqual(reply, b"")
+        self.assertNotIn("请求处理失败", log.getvalue())
+        self.assertNotIn("Traceback", log.getvalue())
+
 
 class Phase1And2RegressionTests(unittest.TestCase):
     def setUp(self):
@@ -1203,6 +1231,66 @@ class Phase1And2RegressionTests(unittest.TestCase):
         finally:
             reopened.close()
 
+    def test_v125_upgrade_skips_config_name_backfill_and_startup_optimize(self):
+        legacy_db = sqlite3.connect(self.db_path)
+        legacy_db.executescript(
+            """
+            CREATE TABLE connections (
+                id TEXT PRIMARY KEY,
+                start_time INTEGER NOT NULL,
+                end_time INTEGER,
+                last_seen INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                network TEXT NOT NULL DEFAULT '',
+                inbound TEXT NOT NULL DEFAULT '',
+                inbound_type TEXT NOT NULL DEFAULT '',
+                config_name TEXT NOT NULL DEFAULT '',
+                source_ip TEXT NOT NULL DEFAULT '',
+                source_port INTEGER NOT NULL DEFAULT 0,
+                destination TEXT NOT NULL DEFAULT '',
+                destination_ip TEXT NOT NULL DEFAULT '',
+                destination_port INTEGER NOT NULL DEFAULT 0,
+                host TEXT NOT NULL DEFAULT '',
+                user TEXT NOT NULL DEFAULT '',
+                protocol TEXT NOT NULL DEFAULT '',
+                process TEXT NOT NULL DEFAULT '',
+                outbound TEXT NOT NULL DEFAULT '',
+                chains TEXT NOT NULL DEFAULT '[]',
+                rule TEXT NOT NULL DEFAULT '',
+                upload INTEGER NOT NULL DEFAULT 0,
+                download INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO connections (id, start_time, last_seen, status, inbound, config_name)
+            VALUES ('v125-row', 100, 200, 'closed', 'vless-443', '');
+            CREATE INDEX idx_connections_status ON connections(status);
+            CREATE INDEX idx_connections_host ON connections(host);
+            """
+        )
+        legacy_db.commit()
+        legacy_db.close()
+
+        statements = []
+        real_connect = audit._store_mod.sqlite3.connect
+
+        def tracing_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(statements.append)
+            return conn
+
+        with mock.patch.object(audit._store_mod.sqlite3, "connect", side_effect=tracing_connect):
+            store = audit.AuditStore(self.db_path, 90)
+        try:
+            store.db.set_trace_callback(None)
+            self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], audit.SCHEMA_USER_VERSION)
+            indexes = {row[0] for row in store.db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+            self.assertNotIn("idx_connections_status", indexes)
+            self.assertNotIn("idx_connections_host", indexes)
+            self.assertIn("idx_connections_active_last_seen", indexes)
+            self.assertFalse(any("UPDATE connections SET config_name = inbound" in sql for sql in statements))
+            self.assertFalse(any("PRAGMA optimize" in sql for sql in statements))
+        finally:
+            store.close()
+
     def test_active_page_caps_limit_to_active_count(self):
         store = audit.AuditStore(self.db_path, 90)
         try:
@@ -1256,11 +1344,10 @@ class Phase1And2RegressionTests(unittest.TestCase):
         finally:
             store.close()
 
-    def test_reader_pool_reuses_connection_and_clears_trace(self):
+    def test_reader_pool_reuses_connection_and_closes_readers(self):
         store = audit.AuditStore(self.db_path, 90, sqlite_read_slots=2)
         try:
             r1 = store._reader()
-            r1.set_trace_callback(lambda _s: None)
             store.release_reader()
             r2 = store._reader()
             self.assertIs(r1, r2)
@@ -1528,6 +1615,29 @@ class Phase1And2RegressionTests(unittest.TestCase):
             audit.resolve_client_ip("198.51.100.77", "203.0.113.9", trusted),
             "198.51.100.77",
         )
+
+    def test_auth_rate_limiter_sweeps_expired_entries_before_evicting_active_clients(self):
+        limiter = audit.AuthRateLimiter(max_failures=5, window_seconds=2.0, lockout_seconds=60, max_clients=16)
+        with mock.patch.object(audit._http_api_mod.time, "monotonic", return_value=100.0):
+            for idx in range(15):
+                limiter.record_failure(f"198.51.100.{idx}")
+        with mock.patch.object(audit._http_api_mod.time, "monotonic", return_value=101.5):
+            limiter.record_failure("198.51.100.99")
+        # 102.5 时前 15 个在 100.0 失败的已过期，但 .99 仍活跃；即使不到 5s 也要优先清理过期项。
+        with mock.patch.object(audit._http_api_mod.time, "monotonic", return_value=102.5):
+            limiter.record_failure("198.51.100.100")
+        self.assertIn("198.51.100.99", limiter.clients)
+        self.assertIn("198.51.100.100", limiter.clients)
+        self.assertEqual(len(limiter.clients), 2)
+
+    def test_wait_keepalive_idle_returns_false_on_socket_oserror(self):
+        handler = audit.AuditHandler.__new__(audit.AuditHandler)
+        handler._requests_handled = 1
+        handler.timeout = 30
+        bad_sock = mock.Mock()
+        bad_sock.fileno.side_effect = OSError("bad fd")
+        handler.connection = bad_sock
+        self.assertFalse(handler._wait_keepalive_idle())
 
     def test_response_cache_single_flight_and_set_alias(self):
         cache = audit.ResponseCache(30)

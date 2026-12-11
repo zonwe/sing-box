@@ -52,15 +52,22 @@ IDLE_LAST_SEEN_SYNC_SECONDS = 30
 SQLITE_DEFAULT_MMAP_MB = 256
 SQLITE_DEFAULT_CACHE_MB = 16
 SQLITE_DEFAULT_READER_CACHE_MB = 8
-SQLITE_MMAP_BYTES = SQLITE_DEFAULT_MMAP_MB * 1024 * 1024
 SQLITE_FALLBACK_CACHE_KIB = 32 * 1024
 SQLITE_WAL_AUTOCHECKPOINT = 4000
 SQLITE_JOURNAL_SIZE_LIMIT = 64 * 1024 * 1024
 SQLITE_ANALYSIS_LIMIT = 400
 STORE_READ_SLOTS = 6
 STORE_READ_SLOT_WAIT = 2.0
-STORE_READ_LOCK_WAIT = 3.0
 STORE_CLOSE_LOCK_WAIT = 5.0
+POLL_INTERVAL_BOUNDS = (1, 60)
+IDLE_INTERVAL_BOUNDS = (0, MAX_IDLE_INTERVAL)
+REFRESH_INTERVAL_BOUNDS = (5, MAX_REFRESH_INTERVAL)
+CACHE_SECONDS_BOUNDS = (0, 300)
+FLUSH_INTERVAL_BOUNDS = (0, MAX_FLUSH_INTERVAL)
+SQLITE_MMAP_MB_BOUNDS = (0, 1024)
+SQLITE_CACHE_MB_BOUNDS = (2, 256)
+SQLITE_READER_CACHE_MB_BOUNDS = (1, 128)
+SQLITE_READ_SLOTS_BOUNDS = (1, 32)
 # 分批清理单次事务删除上限，避免历史数据量较大时长时间持锁阻塞采集。
 PURGE_BATCH_SIZE = 5000
 PURGE_SCHEDULED_MAX_BATCHES = 4
@@ -133,6 +140,10 @@ def as_int(value, default=0):
 
 def clamp(value, minimum, maximum):
     return max(minimum, min(maximum, value))
+
+
+def _like_pattern(text):
+    return "%{}%".format(text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
 
 
 def sanitize_csv_cell(value):
@@ -245,6 +256,24 @@ class AuditStore:
     CONNECTION_UPDATE_COLUMNS = tuple(
         column for column in CONNECTION_COLUMNS if column not in ("id", "start_time")
     )
+    _INS_START_TIME = CONNECTION_COLUMNS.index("start_time")
+    _INS_END_TIME = CONNECTION_COLUMNS.index("end_time")
+    _INS_LAST_SEEN = CONNECTION_COLUMNS.index("last_seen")
+    _INS_STATUS = CONNECTION_COLUMNS.index("status")
+    _INS_UPLOAD = CONNECTION_COLUMNS.index("upload")
+    _INS_DOWNLOAD = CONNECTION_COLUMNS.index("download")
+    _UPD_LAST_SEEN = CONNECTION_UPDATE_COLUMNS.index("last_seen")
+    _UPD_UPLOAD = CONNECTION_UPDATE_COLUMNS.index("upload")
+    _UPD_DOWNLOAD = CONNECTION_UPDATE_COLUMNS.index("download")
+    PURGE_SPECS = (
+        ("samples", "traffic_samples", "ts < ?"),
+        ("traffic_15m", "traffic_15m", "ts < ?"),
+        ("connections", "connections", "status != 'active' AND last_seen < ?"),
+        ("usage_samples", "usage_samples", "ts < ?"),
+        ("destination_samples", "destination_samples", "ts < ?"),
+        ("flow_samples", "flow_samples", "ts < ?"),
+        ("option_samples", "option_samples", "ts < ?"),
+    )
     CONNECTION_HOT_COLUMNS = ("last_seen", "upload", "download")
     CONNECTION_META_COLUMNS = tuple(
         column for column in CONNECTION_UPDATE_COLUMNS
@@ -345,18 +374,18 @@ class AuditStore:
         self.is_memory = database == ":memory:" or str(database).startswith("file::memory:")
         self.read_only = bool(read_only)
         self.retention_days = clamp(as_int(retention_days, 90), 1, 3650)
-        self.flush_interval = clamp(as_int(flush_interval, DEFAULT_FLUSH_INTERVAL), 0, MAX_FLUSH_INTERVAL)
+        self.flush_interval = clamp(as_int(flush_interval, DEFAULT_FLUSH_INTERVAL), *FLUSH_INTERVAL_BOUNDS)
         mmap_mb = (
             SQLITE_DEFAULT_MMAP_MB
             if sqlite_mmap_mb is None
-            else clamp(as_int(sqlite_mmap_mb, SQLITE_DEFAULT_MMAP_MB), 0, 1024)
+            else clamp(as_int(sqlite_mmap_mb, SQLITE_DEFAULT_MMAP_MB), *SQLITE_MMAP_MB_BOUNDS)
         )
         self.sqlite_mmap_bytes = mmap_mb * 1024 * 1024
-        self.sqlite_cache_kib = clamp(as_int(sqlite_cache_mb, SQLITE_DEFAULT_CACHE_MB), 2, 256) * 1024
+        self.sqlite_cache_kib = clamp(as_int(sqlite_cache_mb, SQLITE_DEFAULT_CACHE_MB), *SQLITE_CACHE_MB_BOUNDS) * 1024
         self.sqlite_reader_cache_kib = (
-            clamp(as_int(sqlite_reader_cache_mb, SQLITE_DEFAULT_READER_CACHE_MB), 1, 128) * 1024
+            clamp(as_int(sqlite_reader_cache_mb, SQLITE_DEFAULT_READER_CACHE_MB), *SQLITE_READER_CACHE_MB_BOUNDS) * 1024
         )
-        self.read_slots_count = clamp(as_int(sqlite_read_slots, STORE_READ_SLOTS), 1, 32)
+        self.read_slots_count = clamp(as_int(sqlite_read_slots, STORE_READ_SLOTS), *SQLITE_READ_SLOTS_BOUNDS)
         temp_mode = str(sqlite_temp_store or "memory").strip().lower()
         self.sqlite_temp_store = "FILE" if temp_mode == "file" else "MEMORY"
         self.lock = threading.RLock()
@@ -423,7 +452,6 @@ class AuditStore:
         self._migrate()
         self._load_active_connections()
         self._load_state_cache()
-        self._run_optimize()
         if not self.is_memory:
             try:
                 os.chmod(database, 0o640)
@@ -479,18 +507,18 @@ class AuditStore:
         except sqlite3.Error:
             pass
 
-    def _open_read_cache(self, connection=None):
-        self._configure_connection(connection=connection, reader=connection not in (None, self.db))
-
     def _run_optimize(self):
-        try:
-            self.db.execute("PRAGMA analysis_limit={}".format(SQLITE_ANALYSIS_LIMIT))
-        except sqlite3.Error:
-            pass
-        try:
-            self.db.execute("PRAGMA optimize")
-        except sqlite3.Error:
-            pass
+        with self.lock:
+            if self._closed:
+                return
+            try:
+                self.db.execute("PRAGMA analysis_limit={}".format(SQLITE_ANALYSIS_LIMIT))
+            except sqlite3.Error:
+                pass
+            try:
+                self.db.execute("PRAGMA optimize")
+            except sqlite3.Error:
+                pass
 
     def _open_reader_connection(self):
         connection = sqlite3.connect(self.database, check_same_thread=False)
@@ -529,10 +557,7 @@ class AuditStore:
         if connection is None:
             return
         self.local.connection = None
-        if connection is self.db:
-            return
         try:
-            connection.set_trace_callback(None)
             if connection.in_transaction:
                 connection.rollback()
         except sqlite3.Error:
@@ -663,14 +688,12 @@ class AuditStore:
                     columns = {row[1] for row in self.db.execute("PRAGMA table_info(connections)").fetchall()}
                     if "config_name" not in columns:
                         self.db.execute("ALTER TABLE connections ADD COLUMN config_name TEXT NOT NULL DEFAULT ''")
-                    # 仅在版本迁移时回填 config_name，避免每次重启全表扫描。
-                    self.db.execute(
-                        "UPDATE connections SET config_name = inbound WHERE config_name = '' AND inbound != ''"
-                    )
-                # 先删除旧索引（尤其是 idx_connections_status），避免优化器误选旧索引而非部分索引。
-                for index_name in LEGACY_DROPPED_INDEXES:
-                    if index_name == "idx_connections_status" and not self.supports_partial_index:
-                        continue
+                        # 仅在首次新增 config_name 列时回填，避免已有该列的旧库升级时全表扫描。
+                        self.db.execute(
+                            "UPDATE connections SET config_name = inbound WHERE config_name = '' AND inbound != ''"
+                        )
+                # 先删除确认存在的旧索引（尤其是 idx_connections_status），避免优化器误选旧索引而非部分索引。
+                for index_name in stale_indexes:
                     self.db.execute("DROP INDEX IF EXISTS {}".format(index_name))
                 if self.supports_partial_index:
                     self.db.execute(
@@ -757,9 +780,7 @@ class AuditStore:
 
     @staticmethod
     def _connection_record(connection, now, resolver=None, parse_start=True, refresh_resolver=True):
-        metadata = connection.get("metadata")
-        if not isinstance(metadata, dict):
-            metadata = {}
+        metadata = connection.get("metadata") or {}
         chains = connection.get("chains") or []
         if not isinstance(chains, list):
             chains = [str(chains)]
@@ -811,8 +832,6 @@ class AuditStore:
 
     @staticmethod
     def _serialize_chains(chains_value):
-        if isinstance(chains_value, str):
-            return chains_value
         return json.dumps(list(chains_value), ensure_ascii=False, separators=(",", ":"))
 
     @staticmethod
@@ -858,9 +877,9 @@ class AuditStore:
             # 显式 flush（退出/清理前）把延迟的 0 增量活跃连接 last_seen 一并同步。
             for conn_id, latest_seen in self._active_last_seen.items():
                 if conn_id in self._pending_inserts:
-                    self._pending_inserts[conn_id][3] = latest_seen
+                    self._pending_inserts[conn_id][self._INS_LAST_SEEN] = latest_seen
                 elif conn_id in self._pending_updates:
-                    self._pending_updates[conn_id][1] = latest_seen
+                    self._pending_updates[conn_id][self._UPD_LAST_SEEN] = latest_seen
                 elif conn_id not in self._pending_hot_updates and conn_id not in self._pending_closes:
                     if latest_seen > self._db_last_seen.get(conn_id, -1):
                         baseline = self.active_connections.get(conn_id)
@@ -951,13 +970,13 @@ class AuditStore:
                 ]
                 self.db.executemany(self.CONNECTION_UPDATE_SQL, update_rows)
                 for conn_id, vals in self._pending_updates.items():
-                    flushed_last_seen[conn_id] = vals[1]
+                    flushed_last_seen[conn_id] = vals[self._UPD_LAST_SEEN]
 
             if self._pending_inserts:
                 self.db.executemany(self.CONNECTION_INSERT_SQL, list(self._pending_inserts.values()))
                 for conn_id, vals in self._pending_inserts.items():
-                    if vals[4] == "active":
-                        flushed_last_seen[conn_id] = vals[3]
+                    if vals[self._INS_STATUS] == "active":
+                        flushed_last_seen[conn_id] = vals[self._INS_LAST_SEEN]
 
             if self._pending_usage:
                 usage_rows = [
@@ -1042,9 +1061,7 @@ class AuditStore:
 
         # 在持锁与开事务之外刷新本地配置文件缓存，避免磁盘 stat/read 阻塞 SQLite 写入。
         if resolver is not None:
-            refresh_fn = getattr(resolver, "refresh", None)
-            if callable(refresh_fn):
-                refresh_fn()
+            resolver.refresh()
 
         should_purge = False
         day_bucket = (now // OPTION_BUCKET_SECONDS) * OPTION_BUCKET_SECONDS
@@ -1084,18 +1101,16 @@ class AuditStore:
             )
             sample_seconds = max(0.0, sampled_at - previous_sample)
             initial_snapshot = old_upload is None and old_download is None
-            upload_delta = (
-                0
-                if old_upload is None
-                else (upload_total - as_int(old_upload) if upload_total >= as_int(old_upload) else upload_total)
-            )
-            download_delta = (
-                0
-                if old_download is None
-                else (download_total - as_int(old_download) if download_total >= as_int(old_download) else download_total)
-            )
-            upload_delta = max(0, upload_delta)
-            download_delta = max(0, download_delta)
+            if old_upload is None:
+                upload_delta = 0
+            else:
+                old_up_val = as_int(old_upload)
+                upload_delta = upload_total - old_up_val if upload_total >= old_up_val else upload_total
+            if old_download is None:
+                download_delta = 0
+            else:
+                old_down_val = as_int(old_download)
+                download_delta = download_total - old_down_val if download_total >= old_down_val else download_total
             new_up_speed = int(upload_delta / sample_seconds) if sample_seconds else 0
             new_down_speed = int(download_delta / sample_seconds) if sample_seconds else 0
             prev_up_speed = as_int(state.get("collector_upload_speed"))
@@ -1121,9 +1136,6 @@ class AuditStore:
             else:
                 seen_options = set(self._seen_options) if immediate_mode else self._seen_options
 
-            if immediate_mode:
-                self._reset_pending_buffers()
-
             if self._pending_state is None:
                 self._pending_state = new_state
             else:
@@ -1146,7 +1158,9 @@ class AuditStore:
                         start_t, seen_t, up_t, down_t = db_existing
                         if conn_id in self._pending_updates:
                             upd_row = self._pending_updates[conn_id]
-                            seen_t, up_t, down_t = upd_row[1], upd_row[19], upd_row[20]
+                            seen_t = upd_row[self._UPD_LAST_SEEN]
+                            up_t = upd_row[self._UPD_UPLOAD]
+                            down_t = upd_row[self._UPD_DOWNLOAD]
                         elif conn_id in self._pending_hot_updates:
                             seen_t, up_t, down_t = self._pending_hot_updates[conn_id]
                         existing = (start_t, up_t, down_t)
@@ -1154,7 +1168,11 @@ class AuditStore:
                     next_meta.pop(conn_id, None)
                 elif existing is None and in_pending_insert:
                     ins_row = self._pending_inserts[conn_id]
-                    existing = (ins_row[1], ins_row[21], ins_row[22])
+                    existing = (
+                        ins_row[self._INS_START_TIME],
+                        ins_row[self._INS_UPLOAD],
+                        ins_row[self._INS_DOWNLOAD],
+                    )
                     next_meta.pop(conn_id, None)
 
                 need_parse_start = existing is None
@@ -1191,11 +1209,11 @@ class AuditStore:
                             round_changed = True
                         else:
                             ins_row = self._pending_inserts[conn_id]
-                            ins_row[2] = None
-                            ins_row[3] = now
-                            ins_row[4] = "active"
-                            ins_row[21] = record["upload"]
-                            ins_row[22] = record["download"]
+                            ins_row[self._INS_END_TIME] = None
+                            ins_row[self._INS_LAST_SEEN] = now
+                            ins_row[self._INS_STATUS] = "active"
+                            ins_row[self._INS_UPLOAD] = record["upload"]
+                            ins_row[self._INS_DOWNLOAD] = record["download"]
                             if connection_upload or connection_download:
                                 round_changed = True
                     elif meta_changed:
@@ -1217,9 +1235,9 @@ class AuditStore:
                         if need_hot_write:
                             if conn_id in self._pending_updates:
                                 upd_row = self._pending_updates[conn_id]
-                                upd_row[1] = now
-                                upd_row[19] = record["upload"]
-                                upd_row[20] = record["download"]
+                                upd_row[self._UPD_LAST_SEEN] = now
+                                upd_row[self._UPD_UPLOAD] = record["upload"]
+                                upd_row[self._UPD_DOWNLOAD] = record["download"]
                             else:
                                 self._pending_hot_updates[conn_id] = (now, record["upload"], record["download"])
                             round_changed = True
@@ -1269,9 +1287,9 @@ class AuditStore:
                 if conn_id in self._pending_inserts:
                     # 同一刷盘窗口内新建又关闭的短连接直接合并为单次 closed INSERT。
                     ins_row = self._pending_inserts[conn_id]
-                    ins_row[2] = now
-                    ins_row[3] = max(ins_row[3], latest_seen)
-                    ins_row[4] = "closed"
+                    ins_row[self._INS_END_TIME] = now
+                    ins_row[self._INS_LAST_SEEN] = max(ins_row[self._INS_LAST_SEEN], latest_seen)
+                    ins_row[self._INS_STATUS] = "closed"
                 else:
                     self._pending_closes[conn_id] = (now, latest_seen)
                 next_meta.pop(conn_id, None)
@@ -1399,14 +1417,9 @@ class AuditStore:
                 self._scheduled_purge_batches = 0
                 self._checkpoint_passive()
 
-        specs = (
-            ("samples", "traffic_samples", "ts < ?", (cutoff,)),
-            ("traffic_15m", "traffic_15m", "ts < ?", (cutoff_15m,)),
-            ("connections", "connections", "status != 'active' AND last_seen < ?", (cutoff,)),
-            ("usage_samples", "usage_samples", "ts < ?", (cutoff,)),
-            ("destination_samples", "destination_samples", "ts < ?", (cutoff,)),
-            ("flow_samples", "flow_samples", "ts < ?", (cutoff,)),
-            ("option_samples", "option_samples", "ts < ?", (cutoff_day,)),
+        specs = tuple(
+            (key, table, where_sql, (cutoff_15m if key == "traffic_15m" else (cutoff_day if key == "option_samples" else cutoff),))
+            for key, table, where_sql in self.PURGE_SPECS
         )
         counts = {key: 0 for key, *_ in specs}
         for key, table, where_sql, params in specs:
@@ -1441,17 +1454,10 @@ class AuditStore:
             self._scheduled_purge_batches = 0
             self._checkpoint_after_purge()
 
-        return {
-            "samples": counts["samples"],
-            "traffic_15m": counts["traffic_15m"],
-            "usage_samples": counts["usage_samples"],
-            "destination_samples": counts["destination_samples"],
-            "flow_samples": counts["flow_samples"],
-            "option_samples": counts["option_samples"],
-            "connections": counts["connections"],
-            "cutoff": cutoff,
-            "completed": completed,
-        }
+        result = dict(counts)
+        result["cutoff"] = cutoff
+        result["completed"] = completed
+        return result
 
     def _run_scheduled_purge(self, now):
         try:
@@ -1467,6 +1473,9 @@ class AuditStore:
                     self._state_set("last_cleanup", now)
                     self._state_cache["last_cleanup"] = str(now)
                     self._last_cleanup_mono = time.monotonic()
+                # 无数据删除时 _checkpoint_after_purge() 不会执行，此处补充定期统计优化。
+                if not any(result.get(key, 0) for key, *_ in self.PURGE_SPECS):
+                    self._run_optimize()
             return result
         except sqlite3.Error as error:
             # 定时清理异常仅记录日志，不向上抛出，避免污染 collector_connected 状态。
@@ -1545,25 +1554,24 @@ class AuditStore:
             params.extend((right_full, until))
         return "(" + " UNION ALL ".join(parts) + ")", params
 
-    def summary(self, range_name, start=None, end=None):
+    @classmethod
+    def _traffic_source(cls, rdb, since, until, allow_15m=True):
+        if allow_15m:
+            bounds = cls._traffic_15m_bounds(rdb, since, until)
+            if bounds is not None:
+                return cls._traffic_union_source(since, until, bounds[0], bounds[1])
+        return "traffic_samples WHERE ts BETWEEN ? AND ?", [since, until]
+
+    def summary(self, range_name, start=None, end=None, window=None):
         rdb = self._reader()
         now = time.time()
-        since, until = self.time_window(range_name, start, end)
+        since, until = window if window is not None else self.time_window(range_name, start, end)
         with self._read(), self._read_tx(rdb):
-            bounds = self._traffic_15m_bounds(rdb, since, until)
-            if bounds is not None:
-                src_sql, src_params = self._traffic_union_source(since, until, bounds[0], bounds[1])
-                totals = rdb.execute(
-                    "SELECT COALESCE(SUM(upload), 0) AS upload, COALESCE(SUM(download), 0) AS download FROM "
-                    + src_sql,
-                    src_params,
-                ).fetchone()
-            else:
-                totals = rdb.execute(
-                    "SELECT COALESCE(SUM(upload), 0) AS upload, COALESCE(SUM(download), 0) AS download "
-                    "FROM traffic_samples WHERE ts BETWEEN ? AND ?",
-                    (since, until),
-                ).fetchone()
+            src_sql, src_params = self._traffic_source(rdb, since, until)
+            totals = rdb.execute(
+                "SELECT COALESCE(SUM(upload), 0) AS upload, COALESCE(SUM(download), 0) AS download FROM " + src_sql,
+                src_params,
+            ).fetchone()
             state = {
                 row["key"]: row["value"]
                 for row in rdb.execute(
@@ -1601,9 +1609,9 @@ class AuditStore:
             "unique_destinations": counts["destinations"] or 0,
         }
 
-    def timeseries(self, range_name, bucket=None, start=None, end=None):
+    def timeseries(self, range_name, bucket=None, start=None, end=None, window=None):
         rdb = self._reader()
-        since, until = self.time_window(range_name, start, end)
+        since, until = window if window is not None else self.time_window(range_name, start, end)
         default_buckets = {"1h": 60, "6h": 300, "24h": 900, "7d": 3600, "30d": 21600, "all": 86400}
         if start or end:
             duration = max(1, until - since)
@@ -1611,25 +1619,14 @@ class AuditStore:
         else:
             default_bucket = default_buckets.get(range_name, 900)
         bucket = clamp(as_int(bucket, default_bucket), 10, 604800)
+        allow_15m = bucket >= TRAFFIC_15M_BUCKET_SECONDS and bucket % TRAFFIC_15M_BUCKET_SECONDS == 0
         with self._read(), self._read_tx(rdb):
-            bounds = (
-                self._traffic_15m_bounds(rdb, since, until)
-                if bucket >= TRAFFIC_15M_BUCKET_SECONDS and bucket % TRAFFIC_15M_BUCKET_SECONDS == 0
-                else None
-            )
-            if bounds is not None:
-                src_sql, src_params = self._traffic_union_source(since, until, bounds[0], bounds[1])
-                rows = rdb.execute(
-                    "SELECT (ts / ?) * ? AS bucket, SUM(upload) AS upload, SUM(download) AS download "
-                    "FROM " + src_sql + " GROUP BY bucket ORDER BY bucket",
-                    [bucket, bucket] + src_params,
-                ).fetchall()
-            else:
-                rows = rdb.execute(
-                    "SELECT (ts / ?) * ? AS bucket, SUM(upload) AS upload, SUM(download) AS download "
-                    "FROM traffic_samples WHERE ts BETWEEN ? AND ? GROUP BY bucket ORDER BY bucket",
-                    (bucket, bucket, since, until),
-                ).fetchall()
+            src_sql, src_params = self._traffic_source(rdb, since, until, allow_15m=allow_15m)
+            rows = rdb.execute(
+                "SELECT (ts / ?) * ? AS bucket, SUM(upload) AS upload, SUM(download) AS download "
+                "FROM " + src_sql + " GROUP BY bucket ORDER BY bucket",
+                [bucket, bucket] + src_params,
+            ).fetchall()
         return {
             "bucket_seconds": bucket,
             "points": [
@@ -1638,33 +1635,23 @@ class AuditStore:
             ],
         }
 
-    def activity(self, range_name, timezone_offset=0, start=None, end=None):
+    def activity(self, range_name, timezone_offset=0, start=None, end=None, window=None):
         """Aggregate traffic by local weekday and hour for a compact heatmap."""
         rdb = self._reader()
-        since, until = self.time_window(range_name, start, end)
+        since, until = window if window is not None else self.time_window(range_name, start, end)
         tz_minutes = clamp(as_int(timezone_offset, 0), -840, 840)
         shift_seconds = -tz_minutes * 60
         with self._read(), self._read_tx(rdb):
-            bounds = self._traffic_15m_bounds(rdb, since, until) if tz_minutes % 15 == 0 else None
-            if bounds is not None:
-                src_sql, src_params = self._traffic_union_source(since, until, bounds[0], bounds[1])
-                rows = rdb.execute(
-                    "SELECT ((ts + ?) / 86400 + 4) % 7 AS weekday, "
-                    "((ts + ?) / 3600) % 24 AS hour, "
-                    "SUM(upload) AS upload, SUM(download) AS download "
-                    "FROM " + src_sql + " GROUP BY weekday, hour ORDER BY weekday, hour",
-                    [shift_seconds, shift_seconds] + src_params,
-                ).fetchall()
-            else:
-                rows = rdb.execute(
-                    "SELECT ((ts + ?) / 86400 + 4) % 7 AS weekday, "
-                    "((ts + ?) / 3600) % 24 AS hour, "
-                    "SUM(upload) AS upload, SUM(download) AS download "
-                    "FROM traffic_samples WHERE ts BETWEEN ? AND ? GROUP BY weekday, hour ORDER BY weekday, hour",
-                    (shift_seconds, shift_seconds, since, until),
-                ).fetchall()
+            src_sql, src_params = self._traffic_source(rdb, since, until, allow_15m=(tz_minutes % 15 == 0))
+            rows = rdb.execute(
+                "SELECT ((ts + ?) / 86400 + 4) % 7 AS weekday, "
+                "((ts + ?) / 3600) % 24 AS hour, "
+                "SUM(upload) AS upload, SUM(download) AS download "
+                "FROM " + src_sql + " GROUP BY weekday, hour ORDER BY weekday, hour",
+                [shift_seconds, shift_seconds] + src_params,
+            ).fetchall()
         return {
-            "timezone_offset": -shift_seconds // 60,
+            "timezone_offset": tz_minutes,
             "cells": [
                 {
                     "weekday": row["weekday"], "hour": row["hour"],
@@ -1675,9 +1662,9 @@ class AuditStore:
             ],
         }
 
-    def top_destinations(self, range_name, limit=8, start=None, end=None):
+    def top_destinations(self, range_name, limit=8, start=None, end=None, window=None):
         rdb = self._reader()
-        since, until = self.time_window(range_name, start, end)
+        since, until = window if window is not None else self.time_window(range_name, start, end)
         since = (since // DESTINATION_BUCKET_SECONDS) * DESTINATION_BUCKET_SECONDS
         until = (until // DESTINATION_BUCKET_SECONDS) * DESTINATION_BUCKET_SECONDS
         limit = clamp(as_int(limit, 8), 1, 50)
@@ -1690,10 +1677,10 @@ class AuditStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def traffic_flow(self, range_name, limit=12, start=None, end=None):
+    def traffic_flow(self, range_name, limit=12, start=None, end=None, window=None):
         """Aggregate the busiest connection paths seen inside a time window."""
         rdb = self._reader()
-        since, until = self.time_window(range_name, start, end)
+        since, until = window if window is not None else self.time_window(range_name, start, end)
         since = (since // FLOW_BUCKET_SECONDS) * FLOW_BUCKET_SECONDS
         until = (until // FLOW_BUCKET_SECONDS) * FLOW_BUCKET_SECONDS
         limit = clamp(as_int(limit, 12), 1, 30)
@@ -1722,9 +1709,9 @@ class AuditStore:
             "scope": "paths_sampled_in_window",
         }
 
-    def options(self, range_name, start=None, end=None):
+    def options(self, range_name, start=None, end=None, window=None):
         rdb = self._reader()
-        since, until = self.time_window(range_name, start, end)
+        since, until = window if window is not None else self.time_window(range_name, start, end)
         since_day = (since // OPTION_BUCKET_SECONDS) * OPTION_BUCKET_SECONDS
         until_day = (until // OPTION_BUCKET_SECONDS) * OPTION_BUCKET_SECONDS
         with self._read(), self._read_tx(rdb):
@@ -1769,7 +1756,7 @@ class AuditStore:
                 values.append(value)
         search = params.get("search", [""])[0].strip()
         if search:
-            pattern = "%{}%".format(search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
+            pattern = _like_pattern(search)
             clauses.append(
                 "(source_ip LIKE ? ESCAPE '\\' OR destination LIKE ? ESCAPE '\\' OR destination_ip LIKE ? ESCAPE '\\' "
                 "OR host LIKE ? ESCAPE '\\' OR user LIKE ? ESCAPE '\\' OR inbound LIKE ? ESCAPE '\\' "
@@ -1792,12 +1779,11 @@ class AuditStore:
                 values.append(value)
         config_search = params.get("config_search", [""])[0].strip()
         if config_search:
-            pattern = "%{}%".format(config_search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
             clauses.append("config_name LIKE ? ESCAPE '\\'")
-            values.append(pattern)
+            values.append(_like_pattern(config_search))
         search = params.get("search", [""])[0].strip()
         if search:
-            pattern = "%{}%".format(search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
+            pattern = _like_pattern(search)
             clauses.append(
                 "(source_ip LIKE ? ESCAPE '\\' OR config_name LIKE ? ESCAPE '\\' OR user LIKE ? ESCAPE '\\')"
             )
@@ -1817,46 +1803,6 @@ class AuditStore:
         since = (window[0] // USAGE_BUCKET_SECONDS) * USAGE_BUCKET_SECONDS
         until = (window[1] // USAGE_BUCKET_SECONDS) * USAGE_BUCKET_SECONDS + USAGE_BUCKET_SECONDS - 1
         return since, until
-
-    @staticmethod
-    def _connection_counts_query(params, group_columns, window=None):
-        raw_window = window if window is not None else AuditStore._params_window(params)
-        since, until = AuditStore._usage_window_bounds(raw_window)
-        clauses = ["start_time <= ?", "last_seen >= ?"]
-        values = [until, since]
-        for key, column in (("source_ip", "source_ip"), ("config", "config_name"), ("user", "user")):
-            value = params.get(key, [""])[0].strip()
-            if value:
-                clauses.append(column + " = ?")
-                values.append(value)
-        config_search = params.get("config_search", [""])[0].strip()
-        if config_search:
-            pattern = "%{}%".format(config_search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
-            clauses.append("config_name LIKE ? ESCAPE '\\'")
-            values.append(pattern)
-        search = params.get("search", [""])[0].strip()
-        if search:
-            pattern = "%{}%".format(search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
-            clauses.append(
-                "(source_ip LIKE ? ESCAPE '\\' OR config_name LIKE ? ESCAPE '\\' OR user LIKE ? ESCAPE '\\')"
-            )
-            values.extend([pattern] * 3)
-        return (
-            "SELECT " + ", ".join(group_columns) + ", COUNT(*) AS connections FROM connections "
-            "INDEXED BY idx_connections_last_seen WHERE "
-            + " AND ".join(clauses) + " GROUP BY " + ", ".join(group_columns),
-            values,
-        )
-
-    @staticmethod
-    def _identity_connection_counts(params, window=None):
-        return AuditStore._connection_counts_query(params, ("source_ip", "config_name", "user"), window=window)
-
-    def _connection_count_map(self, params, window=None):
-        rdb = self._reader()
-        query, values = self._identity_connection_counts(params, window=window)
-        rows = rdb.execute(query, values).fetchall()
-        return {(row["source_ip"], row["config_name"], row["user"]): row["connections"] for row in rows}
 
     def _page_identity_connection_counts(self, rdb, window, keys):
         """仅针对当前分页命中的身份键统计重叠连接数，避免把全表身份拉入内存 dict。"""
@@ -1904,7 +1850,7 @@ class AuditStore:
                 base_values.append(value)
         search = params.get("search", [""])[0].strip()
         if search:
-            pattern = "%{}%".format(search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
+            pattern = _like_pattern(search)
             base_clauses.append(
                 "(source_ip LIKE ? ESCAPE '\\' OR config_name LIKE ? ESCAPE '\\' OR user LIKE ? ESCAPE '\\')"
             )
@@ -1924,14 +1870,22 @@ class AuditStore:
                 counts[row["config_name"]] = row["connections"]
         return counts
 
-    def client_usage(self, params):
+    def client_usage(self, params, window=None):
         rdb = self._reader()
-        window = self._params_window(params)
+        window = window if window is not None else self._params_window(params)
         where, values = self._usage_where(params, window=window)
         group = " GROUP BY source_ip, config_name, user"
         page = max(1, as_int(params.get("page", [1])[0], 1))
         limit = clamp(as_int(params.get("limit", [50])[0], 50), 1, 200)
         offset = (page - 1) * limit
+
+        def count_total():
+            return rdb.execute(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT source_ip, config_name, user FROM usage_samples WHERE "
+                + where + ")",
+                values,
+            ).fetchone()[0]
+
         with self._read(), self._read_tx(rdb):
             if self.supports_window:
                 rows = rdb.execute(
@@ -1942,22 +1896,9 @@ class AuditStore:
                     + " ORDER BY total DESC, source_ip LIMIT ? OFFSET ?",
                     values + [limit, offset],
                 ).fetchall()
-                if rows:
-                    total = rows[0]["_total"]
-                elif offset > 0:
-                    total = rdb.execute(
-                        "SELECT COUNT(*) FROM (SELECT DISTINCT source_ip, config_name, user "
-                        "FROM usage_samples WHERE " + where + ")",
-                        values,
-                    ).fetchone()[0]
-                else:
-                    total = 0
+                total = rows[0]["_total"] if rows else (count_total() if offset > 0 else 0)
             else:
-                total = rdb.execute(
-                    "SELECT COUNT(*) FROM (SELECT DISTINCT source_ip, config_name, user "
-                    "FROM usage_samples WHERE " + where + ")",
-                    values,
-                ).fetchone()[0]
+                total = count_total()
                 rows = rdb.execute(
                     self._usage_select() + where + group + " ORDER BY total DESC, source_ip LIMIT ? OFFSET ?",
                     values + [limit, offset],
@@ -1977,11 +1918,6 @@ class AuditStore:
             "pages": max(1, (total + limit - 1) // limit), "bucket_seconds": USAGE_BUCKET_SECONDS,
         }
 
-    def _config_connection_count_map(self, params, window=None):
-        rdb = self._reader()
-        query, values = self._connection_counts_query(params, ("config_name",), window=window)
-        return {row["config_name"]: row["connections"] for row in rdb.execute(query, values).fetchall()}
-
     @staticmethod
     def _config_usage_select():
         return (
@@ -1992,9 +1928,9 @@ class AuditStore:
             "SUM(upload) + SUM(download) AS total FROM usage_samples WHERE "
         )
 
-    def config_usage(self, params):
+    def config_usage(self, params, window=None):
         rdb = self._reader()
-        window = self._params_window(params)
+        window = window if window is not None else self._params_window(params)
         where, values = self._usage_where(params, window=window)
         group = " GROUP BY config_name"
         page = max(1, as_int(params.get("page", [1])[0], 1))
@@ -2020,9 +1956,9 @@ class AuditStore:
             "pages": max(1, (total + limit - 1) // limit), "bucket_seconds": USAGE_BUCKET_SECONDS,
         }
 
-    def connections(self, params):
+    def connections(self, params, window=None):
         rdb = self._reader()
-        window = self._params_window(params)
+        window = window if window is not None else self._params_window(params)
         where, values = self._connection_where(params, window=window)
         status_filter = params.get("status", [""])[0].strip()
         page = max(1, as_int(params.get("page", [1])[0], 1))
@@ -2077,15 +2013,11 @@ class AuditStore:
                 page_query(" AND status != 'active'"),
                 values + [limit, offset - active_count],
             ).fetchall()
-        active_limit = max(0, min(limit, active_count - offset))
-        active = (
-            rdb.execute(
-                page_query(" AND status = 'active'", use_active_index=True),
-                values + [active_limit, offset],
-            ).fetchall()
-            if active_limit > 0
-            else []
-        )
+        active_limit = min(limit, active_count - offset)
+        active = rdb.execute(
+            page_query(" AND status = 'active'", use_active_index=True),
+            values + [active_limit, offset],
+        ).fetchall()
         remaining = limit - len(active)
         if remaining <= 0:
             return active
@@ -2101,32 +2033,6 @@ class AuditStore:
             item = transform(row)
             return [sanitize_csv_cell(item.get(key)) for key in columns]
         return [sanitize_csv_cell(row[key]) for key in columns]
-
-    @staticmethod
-    def _write_tabular_export(rows, columns, export_format, output, transform=None):
-        """统一的 CSV/JSON 流式导出实现，并对 CSV 单元格执行公式注入转义。"""
-        if export_format == "csv":
-            output.write(b"\xef\xbb\xbf")
-            text_output = io.TextIOWrapper(output, encoding="utf-8", newline="")
-            try:
-                writer = csv.writer(text_output)
-                writer.writerow(columns)
-                for row in rows:
-                    writer.writerow(AuditStore._row_to_csv_values(row, columns, transform))
-                text_output.flush()
-            finally:
-                text_output.detach()
-        else:
-            output.write(b"[\n")
-            first = True
-            for row in rows:
-                if not first:
-                    output.write(b",\n")
-                item = transform(row) if transform else dict(row)
-                output.write(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-                first = False
-            output.write(b"\n]\n")
-        return output.tell()
 
     @staticmethod
     def _iter_formatted_export(batches, columns, export_format, transform=None):
@@ -2258,10 +2164,10 @@ class AuditStore:
                 break
             offset += len(rows)
 
-    def iter_export_chunks(self, params, export_format, usage=False, config_usage=False, batch_size=EXPORT_BATCH_SIZE):
+    def iter_export_chunks(self, params, export_format, usage=False, config_usage=False, batch_size=EXPORT_BATCH_SIZE, window=None):
         """分批流式导出 CSV/JSON 字节块，每批之间释放读事务与读槽位。"""
         batch_size = max(1, as_int(batch_size, EXPORT_BATCH_SIZE))
-        window = self._params_window(params)
+        window = window if window is not None else self._params_window(params)
         if config_usage:
             return self._iter_formatted_export(
                 self._iter_config_usage_export_batches(params, window, batch_size),

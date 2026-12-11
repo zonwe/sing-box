@@ -24,33 +24,8 @@ import collector as _collector_mod  # noqa: E402
 import http_api as _http_api_mod  # noqa: E402
 import store as _store_mod  # noqa: E402
 
-from collector import (  # noqa: E402
-    COLLECTOR_BACKPRESSURE_MAX,
-    COLLECTOR_POLL_TIMEOUT,
-    COLLECTOR_RETRY_MAX,
-    COLLECTOR_STATUS_GRACE,
-    COLLECTOR_TRACEBACK_INTERVAL,
-    MAX_SNAPSHOT_BYTES,
-    Collector,
-)
-from http_api import (  # noqa: E402
-    AUTH_RATE_LIMIT_LOCKOUT,
-    AUTH_RATE_LIMIT_MAX_CLIENTS,
-    AUTH_RATE_LIMIT_MAX_FAILURES,
-    AUTH_RATE_LIMIT_WINDOW,
-    CACHE_MAX_BYTES,
-    CACHE_MAX_ENTRIES,
-    CACHEABLE_API_PATHS,
-    CLIENT_IDLE_TIMEOUT,
-    GZIP_COMPRESS_LEVEL,
-    GZIP_MIN_BYTES,
-    MAX_CONCURRENT_CONNECTIONS,
-    OVERLOAD_RETRY_AFTER,
-    POST_BODY_LIMIT,
-    REQUEST_QUEUE_SIZE,
-    REQUEST_READ_DEADLINE,
-    SLOW_REQUEST_SECONDS,
-    STORE_BUSY_RETRY_AFTER,
+from collector import COLLECTOR_RETRY_MAX, Collector
+from http_api import (
     AuditHandler,
     AuthRateLimiter,
     ResponseCache,
@@ -58,88 +33,75 @@ from http_api import (  # noqa: E402
     parse_trusted_proxies,
     resolve_client_ip,
 )
-from store import (  # noqa: E402
-    CSV_FORMULA_PREFIXES,
+from store import (
+    CACHE_SECONDS_BOUNDS,
     DEFAULT_CACHE_SECONDS,
     DEFAULT_FLUSH_INTERVAL,
     DEFAULT_IDLE_INTERVAL,
     DEFAULT_REFRESH_INTERVAL,
-    DESTINATION_BUCKET_SECONDS,
-    EXPORT_BATCH_SIZE,
-    FLOW_BUCKET_SECONDS,
-    IDLE_LAST_SEEN_SYNC_SECONDS,
+    FLUSH_INTERVAL_BOUNDS,
+    IDLE_INTERVAL_BOUNDS,
     LEGACY_DROPPED_INDEXES,
-    MAX_FLUSH_INTERVAL,
     MAX_IDLE_INTERVAL,
-    MAX_PENDING_BUFFER,
-    MAX_REFRESH_INTERVAL,
-    OPTION_BUCKET_SECONDS,
-    PURGE_BATCH_SIZE,
-    PURGE_SCHEDULED_BUDGET_SECONDS,
-    PURGE_SCHEDULED_MAX_BATCHES,
-    RANGES,
+    POLL_INTERVAL_BOUNDS,
+    REFRESH_INTERVAL_BOUNDS,
     SCHEMA_USER_VERSION,
-    SERVICE_VERSION,
+    SQLITE_CACHE_MB_BOUNDS,
     SQLITE_DEFAULT_CACHE_MB,
     SQLITE_DEFAULT_MMAP_MB,
     SQLITE_DEFAULT_READER_CACHE_MB,
     SQLITE_FALLBACK_CACHE_KIB,
     SQLITE_JOURNAL_SIZE_LIMIT,
-    SQLITE_MMAP_BYTES,
+    SQLITE_MMAP_MB_BOUNDS,
+    SQLITE_READER_CACHE_MB_BOUNDS,
+    SQLITE_READ_SLOTS_BOUNDS,
     SQLITE_WAL_AUTOCHECKPOINT,
-    STORE_CLOSE_LOCK_WAIT,
-    STORE_READ_LOCK_WAIT,
-    STORE_READ_SLOT_WAIT,
     STORE_READ_SLOTS,
-    TRAFFIC_15M_BUCKET_SECONDS,
-    USAGE_BUCKET_SECONDS,
     AuditStore,
     ConfigIdentityResolver,
     StoreBusy,
     as_int,
     clamp,
-    parse_timestamp,
-    sanitize_csv_cell,
-    utc_iso,
 )
 
 
 def normalize_settings(config):
     """Fill in the tunables with their defaults."""
-    config["poll_interval"] = clamp(as_int(config.get("poll_interval", 1), 1), 1, 60)
+    config["poll_interval"] = clamp(as_int(config.get("poll_interval", 1), 1), *POLL_INTERVAL_BOUNDS)
     config["idle_interval"] = clamp(
         as_int(config.get("idle_interval", DEFAULT_IDLE_INTERVAL), DEFAULT_IDLE_INTERVAL),
-        0, MAX_IDLE_INTERVAL,
+        *IDLE_INTERVAL_BOUNDS,
     )
     config["refresh_interval"] = clamp(
         as_int(config.get("refresh_interval", DEFAULT_REFRESH_INTERVAL), DEFAULT_REFRESH_INTERVAL),
-        5, MAX_REFRESH_INTERVAL,
+        *REFRESH_INTERVAL_BOUNDS,
     )
     config["cache_seconds"] = clamp(
-        as_int(config.get("cache_seconds", DEFAULT_CACHE_SECONDS), DEFAULT_CACHE_SECONDS), 0, 300
+        as_int(config.get("cache_seconds", DEFAULT_CACHE_SECONDS), DEFAULT_CACHE_SECONDS),
+        *CACHE_SECONDS_BOUNDS,
     )
     config["flush_interval"] = clamp(
         as_int(config.get("flush_interval", DEFAULT_FLUSH_INTERVAL), DEFAULT_FLUSH_INTERVAL),
-        0, MAX_FLUSH_INTERVAL,
+        *FLUSH_INTERVAL_BOUNDS,
     )
     config["sqlite_mmap_mb"] = clamp(
         as_int(config.get("sqlite_mmap_mb", SQLITE_DEFAULT_MMAP_MB), SQLITE_DEFAULT_MMAP_MB),
-        0, 1024,
+        *SQLITE_MMAP_MB_BOUNDS,
     )
     config["sqlite_cache_mb"] = clamp(
         as_int(config.get("sqlite_cache_mb", SQLITE_DEFAULT_CACHE_MB), SQLITE_DEFAULT_CACHE_MB),
-        2, 256,
+        *SQLITE_CACHE_MB_BOUNDS,
     )
     config["sqlite_reader_cache_mb"] = clamp(
         as_int(
             config.get("sqlite_reader_cache_mb", SQLITE_DEFAULT_READER_CACHE_MB),
             SQLITE_DEFAULT_READER_CACHE_MB,
         ),
-        1, 128,
+        *SQLITE_READER_CACHE_MB_BOUNDS,
     )
     config["sqlite_read_slots"] = clamp(
         as_int(config.get("sqlite_read_slots", STORE_READ_SLOTS), STORE_READ_SLOTS),
-        1, 32,
+        *SQLITE_READ_SLOTS_BOUNDS,
     )
     raw_temp = str(config.get("sqlite_temp_store", "memory") or "memory").strip().lower()
     config["sqlite_temp_store"] = "file" if raw_temp == "file" else "memory"
@@ -181,11 +143,16 @@ def load_config(path):
     return config
 
 
-def build_server(config):
-    config = normalize_settings(dict(config))
-    web_root = config.get("web_root") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+def _resolve_web_root(config):
+    web_root = config.get("web_root") or os.path.join(_MODULE_DIR, "web")
     if not os.path.isfile(os.path.join(web_root, "index.html")):
         raise ValueError("找不到前端资源: " + web_root)
+    return web_root
+
+
+def build_server(config):
+    config = normalize_settings(dict(config))
+    web_root = _resolve_web_root(config)
     web_token = str(config.get("web_token") or "")
     if not web_token:
         raise ValueError("web_token 不能为空")
@@ -206,10 +173,7 @@ def build_server(config):
     server.web_token = web_token
     server.refresh_interval = config["refresh_interval"]
     server.response_cache = ResponseCache(config["cache_seconds"])
-    server.auth_limiter = AuthRateLimiter()
     server.trusted_proxy_networks = parse_trusted_proxies(config["trusted_proxies"])
-    server.static_cache = {}
-    server.static_cache_lock = threading.Lock()
     return server
 
 
@@ -243,9 +207,7 @@ def main():
     try:
         config = load_config(args.config)
         if args.check:
-            web_root = config.get("web_root") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
-            if not os.path.isfile(os.path.join(web_root, "index.html")):
-                raise ValueError("找不到前端资源: " + web_root)
+            _resolve_web_root(config)
             check_database_config(config)
             print("配置有效")
             return 0
