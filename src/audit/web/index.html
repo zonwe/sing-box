@@ -40,7 +40,7 @@
 
     <main>
       <section class="overview-grid">
-        <article class="panel chart-panel">
+        <article class="panel">
           <div class="panel-heading chart-heading">
             <div>
               <p class="eyebrow">LIVE OVERVIEW</p>
@@ -116,12 +116,12 @@
           </div>
         </article>
 
-        <article class="panel data-panel flow-panel">
+        <article class="panel data-panel">
           <div class="panel-heading compact-heading">
             <div><p class="eyebrow">TRAFFIC FLOW</p><h2>流量路径</h2></div>
             <span class="panel-note">来源 → 配置 → 路由 → 目标</span>
           </div>
-          <div class="flow-wrap" id="flowWrap">
+          <div class="flow-wrap">
             <svg id="flowChart" role="img" aria-label="来源、配置、路由和目标的流量路径图"></svg>
             <div class="visual-empty" id="flowEmpty">等待连接路径数据</div>
           </div>
@@ -137,7 +137,7 @@
             <button class="tab-button" type="button" data-record-tab="clients">IP / 配置流量</button>
           </nav>
 
-          <section class="record-panel active" data-record-panel="connections">
+          <section class="record-panel" data-record-panel="connections">
             <div class="records-heading">
               <div><p class="eyebrow">CONNECTION LOG</p><h2>连接审计记录</h2></div>
               <div class="filters">

@@ -8,10 +8,6 @@ const exportTimeout = 180000;
 const exportRevokeDelay = 60000;
 const etagCacheMaxEntries = 64;
 const historicalRangeMarginMs = 60000;
-const slowPanelTtlShort = 30000;
-const slowPanelTtlLong = 60000;
-const syncChannelName = "sing-box-audit-sync";
-const tabId = `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
 
 const state = {
   token: sessionStorage.getItem("auditToken") || "", range: "24h", customStart: "", customEnd: "",
@@ -21,9 +17,7 @@ const state = {
   dashboardLoading: false, detailsLoading: false,
   dashboardRequestId: 0, dashboardController: null,
   detailRequestId: 0, detailController: null,
-  activeRecordTab: "connections", optionsRangeKey: "",
-  slowPanelCache: { rangeKey: "", activityAt: 0, flowAt: 0, destinationsAt: 0 },
-  lastDashboardSnapshots: { rangeKey: "", summary: null, series: null, destinations: null, activity: null, flow: null, configs: null },
+  activeRecordTab: "connections", optionsRangeKey: "", lastRangeKey: "",
   renderedKeys: {
     summary: "", series: "", destinations: "", activity: "", flow: "", configs: "",
     connections: "", usage: "", configUsage: "", options: "",
@@ -43,17 +37,6 @@ const chartTimeFormatter = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", m
 const chartDateFormatter = new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit" });
 const etagCache = new Map();
 const inFlightExports = new Set();
-
-function createSyncChannel() {
-  if (typeof window.BroadcastChannel !== "function") return null;
-  try {
-    return new window.BroadcastChannel(syncChannelName);
-  } catch (_ignored) {
-    return null;
-  }
-}
-
-const syncChannel = createSyncChannel();
 
 function formatNumber(value) {
   const number = Number(value);
@@ -90,8 +73,7 @@ function setCachedEtag(key, etag, data) {
 
 function resetPanelCaches() {
   state.optionsRangeKey = "";
-  state.slowPanelCache = { rangeKey: "", activityAt: 0, flowAt: 0, destinationsAt: 0 };
-  state.lastDashboardSnapshots = { rangeKey: "", summary: null, series: null, destinations: null, activity: null, flow: null, configs: null };
+  state.lastRangeKey = "";
   Object.keys(state.renderedKeys).forEach((key) => { state.renderedKeys[key] = ""; });
 }
 
@@ -208,9 +190,16 @@ function handleUnauthorized() {
   showTokenDialog();
 }
 
-async function fetchJsonWithTimeout(path, fetchOptions = {}, timeout = requestTimeout) {
+async function fetchWithTimeout(path, fetchOptions = {}, { timeout = requestTimeout, signal: externalSignal = null, readBody = null } = {}) {
+  if (externalSignal?.aborted) throw createAbortError(true);
   const controller = new AbortController();
   let timedOut = false;
+  let externallyAborted = false;
+  const onExternalAbort = () => {
+    externallyAborted = true;
+    controller.abort();
+  };
+  if (externalSignal) externalSignal.addEventListener("abort", onExternalAbort, { once: true });
   const timer = window.setTimeout(() => {
     timedOut = true;
     controller.abort();
@@ -218,22 +207,32 @@ async function fetchJsonWithTimeout(path, fetchOptions = {}, timeout = requestTi
   try {
     let response;
     try {
-      response = await fetch(path, { ...fetchOptions, cache: "no-store", signal: controller.signal });
+      response = await fetch(path, { cache: "no-store", ...fetchOptions, signal: controller.signal });
     } catch (error) {
+      if (externallyAborted) throw createAbortError(true);
       if (timedOut) throw createAbortError(false);
       throw new Error(failureMessage(error));
     }
-    let body = null;
+    if (!readBody) return { response, body: null };
     try {
-      body = await response.json();
+      const body = await readBody(response);
+      return { response, body };
     } catch (error) {
+      if (externallyAborted) throw createAbortError(true);
       if (timedOut) throw createAbortError(false);
-      if (error && error.name === "AbortError") throw createAbortError(false);
-      body = null;
+      throw error;
     }
-    return { response, body };
   } finally {
     window.clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+async function readJsonSafely(response) {
+  try {
+    return await response.json();
+  } catch (_error) {
+    return null;
   }
 }
 
@@ -254,87 +253,50 @@ async function api(path, options = {}) {
   if (cached && cached.etag && !headers.has("If-None-Match")) {
     headers.set("If-None-Match", cached.etag);
   }
-  const controller = new AbortController();
-  let timedOut = false;
-  let externallyAborted = Boolean(externalSignal && externalSignal.aborted);
-  const onExternalAbort = () => {
-    externallyAborted = true;
-    controller.abort();
-  };
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      throw createAbortError(true);
-    }
-    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+
+  const { response, body: payload } = await fetchWithTimeout(
+    path,
+    { ...fetchOptions, method, headers, cache: allowEtag ? "no-cache" : "no-store" },
+    {
+      timeout,
+      signal: externalSignal,
+      readBody: async (resp) => {
+        if ((resp.status === 304 && cached) || !resp.ok) return null;
+        try {
+          return await resp.json();
+        } catch (_error) {
+          throw new Error("审计服务返回了无效数据");
+        }
+      },
+    },
+  );
+  if (response.status === 304 && cached) {
+    const nextEtag = response.headers.get("ETag") || cached.etag;
+    if (requestToken === state.token) setCachedEtag(path, nextEtag, cached.data);
+    return withMeta ? { data: cached.data, notModified: true } : cached.data;
   }
-  const timer = window.setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeout);
-  try {
-    let response;
-    try {
-      response = await fetch(path, {
-        ...fetchOptions,
-        method,
-        headers,
-        cache: allowEtag ? "no-cache" : "no-store",
-        signal: controller.signal,
-      });
-    } catch (error) {
-      if (externallyAborted) throw createAbortError(true);
-      if (timedOut) throw createAbortError(false);
-      throw new Error(failureMessage(error));
-    }
-    if (response.status === 304 && cached) {
-      const nextEtag = response.headers.get("ETag") || cached.etag;
-      if (requestToken === state.token) setCachedEtag(path, nextEtag, cached.data);
-      return withMeta ? { data: cached.data, notModified: true } : cached.data;
-    }
-    if (response.status === 401) {
-      handleUnauthorized();
-      const error = new Error("访问令牌无效");
-      error.unauthorized = true;
-      throw error;
-    }
-    if (response.status === 429) {
-      const error = new Error("请求过于频繁，已自动降频");
-      error.status = 429;
-      error.retryAfterMs = parseRetryAfterMs(response.headers.get("Retry-After"));
-      throw error;
-    }
-    if (response.status === 503) {
-      const error = new Error("审计服务繁忙，已自动降频");
-      error.status = 503;
-      error.retryAfterMs = parseRetryAfterMs(response.headers.get("Retry-After"));
-      throw error;
-    }
-    if (!response.ok) {
-      const error = new Error(`请求失败 (${response.status})`);
-      error.status = response.status;
-      throw error;
-    }
-    // 超时与外部取消监听需覆盖读体阶段，防止流中断永久挂死或误报无效数据。
-    let payload;
-    try {
-      payload = await response.json();
-    } catch (error) {
-      if (externallyAborted) throw createAbortError(true);
-      if (timedOut) throw createAbortError(false);
-      if (error && error.name === "AbortError") {
-        throw createAbortError(Boolean(externalSignal && externalSignal.aborted));
-      }
-      throw new Error("审计服务返回了无效数据");
-    }
-    if (allowEtag && requestToken === state.token) {
-      const etag = response.headers.get("ETag");
-      if (etag) setCachedEtag(path, etag, payload);
-    }
-    return withMeta ? { data: payload, notModified: false } : payload;
-  } finally {
-    window.clearTimeout(timer);
-    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+  if (response.status === 401) {
+    handleUnauthorized();
+    const error = new Error("访问令牌无效");
+    error.unauthorized = true;
+    throw error;
   }
+  if (response.status === 429 || response.status === 503) {
+    const error = new Error(response.status === 429 ? "请求过于频繁，已自动降频" : "审计服务繁忙，已自动降频");
+    error.status = response.status;
+    error.retryAfterMs = parseRetryAfterMs(response.headers.get("Retry-After"));
+    throw error;
+  }
+  if (!response.ok) {
+    const error = new Error(`请求失败 (${response.status})`);
+    error.status = response.status;
+    throw error;
+  }
+  if (allowEtag && requestToken === state.token) {
+    const etag = response.headers.get("ETag");
+    if (etag) setCachedEtag(path, etag, payload);
+  }
+  return withMeta ? { data: payload, notModified: false } : payload;
 }
 
 function showTokenDialog(message = "") {
@@ -356,15 +318,11 @@ function isHistoricalCustomRange() {
 }
 
 function isUnauthenticatedLocked() {
-  const dialog = $("tokenDialog");
-  return (!state.token && Boolean(dialog && dialog.open)) || (state.authRequired && !state.token);
+  return state.authRequired && !state.token;
 }
 
 function canAutoPoll() {
-  if (!state.bootReady || document.hidden) return false;
-  if (isUnauthenticatedLocked()) return false;
-  if (isHistoricalCustomRange()) return false;
-  return true;
+  return state.bootReady && !document.hidden && !isUnauthenticatedLocked() && !isHistoricalCustomRange();
 }
 
 function computeBackoffDelay(retryAfterMs = 0) {
@@ -373,22 +331,18 @@ function computeBackoffDelay(retryAfterMs = 0) {
     state.refreshInterval * (2 ** Math.min(state.consecutiveFailures, 6)),
   );
   const jittered = Math.round(base * (0.8 + 0.4 * Math.random()));
-  return Math.min(maxRefreshInterval, Math.max(minRefreshInterval, jittered, Number(retryAfterMs) || 0));
+  return Math.min(maxRefreshInterval, Math.max(minRefreshInterval, jittered, retryAfterMs));
 }
 
 function scheduleNextRefresh(outcome, elapsed = 0) {
-  if (!canAutoPoll()) {
+  if (!canAutoPoll() || outcome?.unauthorized) {
     stopRefreshTimer();
     return;
   }
-  if (outcome && outcome.unauthorized) {
-    stopRefreshTimer();
-    return;
-  }
-  if (outcome && outcome.cancelled) return;
+  if (outcome?.cancelled) return;
   if (outcome && !outcome.ok) {
     state.consecutiveFailures += 1;
-    startRefreshTimer(computeBackoffDelay(outcome.retryAfterMs));
+    startRefreshTimer(computeBackoffDelay(outcome.retryAfterMs || 0));
     return;
   }
   state.consecutiveFailures = 0;
@@ -400,7 +354,7 @@ function scheduleNextRefresh(outcome, elapsed = 0) {
 
 async function ensureHealthLoaded() {
   if (state.healthLoaded) return { ok: true, unauthorized: false, retryAfterMs: 0 };
-  const { response, body } = await fetchJsonWithTimeout("/api/health");
+  const { response, body } = await fetchWithTimeout("/api/health", {}, { readBody: readJsonSafely });
   if (response.status === 429 || response.status === 503) {
     const error = new Error(response.status === 429 ? "请求过于频繁，已自动降频" : "审计服务繁忙，已自动降频");
     error.status = response.status;
@@ -419,69 +373,34 @@ async function ensureHealthLoaded() {
   return { ok: true, unauthorized: false, retryAfterMs: 0 };
 }
 
-function startRefreshTimer(delay = state.refreshInterval) {
-  stopRefreshTimer();
-  if (!canAutoPoll()) return;
-  const waitMs = Math.max(0, Number(delay) || 0);
-  state.timer = window.setTimeout(async () => {
-    state.timer = null;
-    if (!canAutoPoll()) return;
-    const started = Date.now();
-    let outcome = { ok: false, unauthorized: false, retryAfterMs: 0, cancelled: false };
-    try {
-      const healthOutcome = await ensureHealthLoaded();
-      if (healthOutcome.unauthorized) {
-        outcome = healthOutcome;
-        return;
-      }
-      outcome = await loadDashboard(false, { force: false });
-    } catch (error) {
-      if (isCancelledError(error)) {
-        outcome = { ok: true, unauthorized: false, retryAfterMs: 0, cancelled: true };
-      } else {
-        outcome = {
-          ok: false,
-          unauthorized: Boolean(error && error.unauthorized),
-          retryAfterMs: Number(error && error.retryAfterMs) || 0,
-          cancelled: false,
-        };
-        if (!outcome.unauthorized) setServiceHealth(failureMessage(error));
-      }
-    } finally {
-      if (!outcome.cancelled) {
-        scheduleNextRefresh(outcome, Date.now() - started);
-      }
-    }
-  }, waitMs);
-}
-
-async function triggerManualDashboard(showNotice) {
-  stopRefreshTimer();
+async function runDashboardCycle({ force = false, showNotice = false, toastOnError = false, markBootReady = false } = {}) {
   const started = Date.now();
   let outcome = { ok: false, unauthorized: false, retryAfterMs: 0, cancelled: false };
   try {
     const healthOutcome = await ensureHealthLoaded();
+    if (markBootReady) state.bootReady = true;
     if (healthOutcome.unauthorized) {
       outcome = healthOutcome;
       return outcome;
     }
-    outcome = await loadDashboard(showNotice, { force: true });
+    outcome = await loadDashboard(showNotice, { force });
     return outcome;
   } catch (error) {
+    if (markBootReady) state.bootReady = true;
     if (isCancelledError(error)) {
       outcome = { ok: true, unauthorized: false, retryAfterMs: 0, cancelled: true };
       return outcome;
     }
     outcome = {
       ok: false,
-      unauthorized: Boolean(error && error.unauthorized),
-      retryAfterMs: Number(error && error.retryAfterMs) || 0,
+      unauthorized: Boolean(error?.unauthorized),
+      retryAfterMs: error?.retryAfterMs || 0,
       cancelled: false,
     };
     if (!outcome.unauthorized) {
       const message = failureMessage(error);
       setServiceHealth(message);
-      if (showNotice) toast(message);
+      if (toastOnError || showNotice) toast(message);
     }
     return outcome;
   } finally {
@@ -489,6 +408,21 @@ async function triggerManualDashboard(showNotice) {
       scheduleNextRefresh(outcome, Date.now() - started);
     }
   }
+}
+
+function startRefreshTimer(delay = state.refreshInterval) {
+  stopRefreshTimer();
+  if (!canAutoPoll()) return;
+  state.timer = window.setTimeout(async () => {
+    state.timer = null;
+    if (!canAutoPoll()) return;
+    await runDashboardCycle({ force: false, showNotice: false });
+  }, delay);
+}
+
+async function triggerManualDashboard(showNotice) {
+  stopRefreshTimer();
+  return runDashboardCycle({ force: true, showNotice, toastOnError: showNotice });
 }
 
 document.addEventListener("visibilitychange", () => {
@@ -534,37 +468,32 @@ function collectorDetail(collector) {
 }
 
 function setHealth(collector) {
-  const safeCollector = collector && typeof collector === "object" ? collector : null;
   const element = $("health");
-  const connected = Boolean(safeCollector && safeCollector.connected);
-  const interval = Number(safeCollector && safeCollector.interval);
+  const connected = Boolean(collector?.connected);
+  const interval = Number(collector?.interval);
   const intervalCopy = Number.isFinite(interval) && interval > 0 ? `每 ${interval} 秒` : "定时";
-  const detail = connected ? `${intervalCopy}采集` : collectorDetail(safeCollector);
+  const detail = connected ? `${intervalCopy}采集` : collectorDetail(collector);
   element.className = `health ${connected ? "ok" : "error"}`;
-  const label = element.querySelector("span");
-  if (label) label.textContent = connected ? "采集正常" : "采集异常";
+  element.querySelector("span").textContent = connected ? "采集正常" : "采集异常";
   element.title = detail;
   $("collectorStatus").textContent = connected ? "采集正常" : "采集异常";
   $("collectorCopy").textContent = connected ? `所有节点正常 · ${intervalCopy}更新` : detail;
-  const pulsePanel = document.querySelector(".pulse-panel");
-  if (pulsePanel) pulsePanel.classList.toggle("error", !connected);
+  document.querySelector(".pulse-panel").classList.toggle("error", !connected);
 }
 
 function setServiceHealth(message) {
   const element = $("health");
   element.className = "health error";
-  const label = element.querySelector("span");
-  if (label) label.textContent = "服务异常";
+  element.querySelector("span").textContent = "服务异常";
   element.title = message || "无法连接审计服务";
 }
 
 function renderSummary(data) {
-  if (!data || typeof data !== "object") return;
-  const total = Math.max(0, Number(data.total) || 0);
-  const download = Math.max(0, Number(data.download) || 0);
-  const upload = Math.max(0, Number(data.upload) || 0);
-  const downloadSpeed = Math.max(0, Number(data.download_speed) || 0);
-  const uploadSpeed = Math.max(0, Number(data.upload_speed) || 0);
+  const total = Number(data.total) || 0;
+  const download = Number(data.download) || 0;
+  const upload = Number(data.upload) || 0;
+  const downloadSpeed = Number(data.download_speed) || 0;
+  const uploadSpeed = Number(data.upload_speed) || 0;
   const downloadPercent = total ? download / total * 100 : 50;
   $("totalTraffic").textContent = formatBytes(total);
   $("downloadTraffic").textContent = formatBytes(download);
@@ -582,6 +511,13 @@ function renderSummary(data) {
   setHealth(data.collector);
 }
 
+function renderEmpty(container, text) {
+  const empty = document.createElement("div");
+  empty.className = "visual-empty";
+  empty.textContent = text;
+  container.replaceChildren(empty);
+}
+
 function cancelHoverFrame() {
   if (state.chartHoverFrame != null) {
     window.cancelAnimationFrame(state.chartHoverFrame);
@@ -590,7 +526,7 @@ function cancelHoverFrame() {
 }
 
 function drawTrafficChart(points = state.series, hoverIndex = state.chartHover) {
-  state.series = Array.isArray(points) ? points.filter((point) => point && typeof point === "object") : [];
+  state.series = points;
   const canvas = $("trafficChart");
   const empty = $("emptyChart");
   const rect = canvas.getBoundingClientRect();
@@ -611,8 +547,8 @@ function drawTrafficChart(points = state.series, hoverIndex = state.chartHover) 
   let max = 0;
   for (let index = 0; index < state.series.length; index += 1) {
     const point = state.series[index];
-    const upload = Math.max(0, Number(point.upload) || 0);
-    const download = Math.max(0, Number(point.download) || 0);
+    const upload = Number(point.upload) || 0;
+    const download = Number(point.download) || 0;
     if (upload > max) max = upload;
     if (download > max) max = download;
   }
@@ -623,7 +559,7 @@ function drawTrafficChart(points = state.series, hoverIndex = state.chartHover) 
   empty.hidden = true;
   const baseline = height - pad.bottom;
   const x = (index) => pad.left + index * (width - pad.left - pad.right) / Math.max(1, state.series.length - 1);
-  const y = (value) => pad.top + (1 - Math.max(0, Number(value) || 0) / max) * (height - pad.top - pad.bottom);
+  const y = (value) => pad.top + (1 - (Number(value) || 0) / max) * (height - pad.top - pad.bottom);
   context.font = "9px ui-monospace, monospace";
   context.textAlign = "left";
   context.lineWidth = 1;
@@ -696,23 +632,19 @@ function drawTrafficChart(points = state.series, hoverIndex = state.chartHover) 
 
 function renderDestinations(items) {
   const container = $("destinations");
-  const sorted = (Array.isArray(items) ? items : [])
-    .filter((item) => item && typeof item === "object")
+  const sorted = items
     .map((item) => {
-      const upload = Math.max(0, Number(item.upload) || 0);
-      const download = Math.max(0, Number(item.download) || 0);
+      const upload = Number(item.upload) || 0;
+      const download = Number(item.download) || 0;
       return { name: item.name, upload, download, total: upload + download };
     })
     .filter((item) => item.total > 0)
     .sort((a, b) => b.total - a.total);
-  container.replaceChildren();
   if (!sorted.length) {
-    const empty = document.createElement("div");
-    empty.className = "visual-empty";
-    empty.textContent = "暂无目标记录";
-    container.append(empty);
+    renderEmpty(container, "暂无目标记录");
     return;
   }
+  container.replaceChildren();
   const rows = [[], []];
   const sums = [0, 0];
   sorted.forEach((item) => {
@@ -749,24 +681,20 @@ function renderDestinations(items) {
 
 function renderConfigChart(items) {
   const container = $("configChart");
-  const rows = (Array.isArray(items) ? items : [])
-    .filter((item) => item && typeof item === "object")
+  const rows = items
     .map((item) => ({
       config_name: item.config_name,
-      total: Math.max(0, Number(item.total) || 0),
-      download: Math.max(0, Number(item.download) || 0),
-      upload: Math.max(0, Number(item.upload) || 0),
+      total: Number(item.total) || 0,
+      download: Number(item.download) || 0,
+      upload: Number(item.upload) || 0,
     }))
     .filter((item) => item.total > 0)
     .slice(0, 6);
-  container.replaceChildren();
   if (!rows.length) {
-    const empty = document.createElement("div");
-    empty.className = "visual-empty";
-    empty.textContent = "等待配置流量数据";
-    container.append(empty);
+    renderEmpty(container, "等待配置流量数据");
     return;
   }
+  container.replaceChildren();
   const maximum = Math.max(...rows.map((item) => item.total), 1);
   const fragment = document.createDocumentFragment();
   rows.forEach((item) => {
@@ -798,21 +726,14 @@ function renderHeatmap(cells) {
   const container = $("heatmap");
   const values = new Map();
   let maximum = 0;
-  if (Array.isArray(cells)) {
-    for (let index = 0; index < cells.length; index += 1) {
-      const cell = cells[index];
-      if (!cell || typeof cell !== "object") continue;
-      const total = Math.max(0, Number(cell.total) || 0);
-      values.set(`${cell.weekday}:${cell.hour}`, total);
-      if (total > maximum) maximum = total;
-    }
+  for (let index = 0; index < cells.length; index += 1) {
+    const cell = cells[index];
+    const total = Number(cell.total) || 0;
+    values.set(`${cell.weekday}:${cell.hour}`, total);
+    if (total > maximum) maximum = total;
   }
   if (!values.size || maximum <= 0) {
-    container.replaceChildren();
-    const empty = document.createElement("div");
-    empty.className = "visual-empty";
-    empty.textContent = "等待时间分布数据";
-    container.append(empty);
+    renderEmpty(container, "等待时间分布数据");
     return;
   }
   const fragment = document.createDocumentFragment();
@@ -853,7 +774,7 @@ function svgElement(name, attributes = {}, text = "") {
 }
 
 function renderFlow(items = state.flowItems) {
-  state.flowItems = Array.isArray(items) ? items.filter((item) => item && typeof item === "object") : [];
+  state.flowItems = items;
   const svg = $("flowChart");
   const empty = $("flowEmpty");
   if (!state.flowItems.length || !state.flowItems.some((item) => (Number(item.total) || 0) > 0)) {
@@ -957,10 +878,7 @@ function normalizePagePayload(data) {
 }
 
 function formatPortLabel(port) {
-  if (port == null || port === "" || port === 0) return "";
-  const numeric = Number(port);
-  if (Number.isInteger(numeric) && numeric > 0 && numeric <= 65535) return `端口 ${numeric}`;
-  return `端口 ${escapeHtml(port)}`;
+  return port ? `端口 ${escapeHtml(port)}` : "";
 }
 
 function renderConnections(data) {
@@ -1020,7 +938,7 @@ function renderOptions(data, rangeKey) {
 
 function connectionQuery(page = state.page) {
   const params = timeParams();
-  params.set("page", String(Math.max(1, Number(page) || 1)));
+  params.set("page", String(page));
   params.set("limit", "50");
   if ($("search").value.trim()) params.set("search", $("search").value.trim());
   if ($("protocol").value) params.set("protocol", $("protocol").value);
@@ -1030,7 +948,7 @@ function connectionQuery(page = state.page) {
 
 function usageQuery(page = state.usagePage) {
   const params = timeParams();
-  params.set("page", String(Math.max(1, Number(page) || 1)));
+  params.set("page", String(page));
   params.set("limit", "50");
   if ($("usageSearch").value.trim()) params.set("search", $("usageSearch").value.trim());
   return params;
@@ -1038,17 +956,10 @@ function usageQuery(page = state.usagePage) {
 
 function configUsageQuery(page = state.configUsagePage) {
   const params = timeParams();
-  params.set("page", String(Math.max(1, Number(page) || 1)));
+  params.set("page", String(page));
   params.set("limit", "50");
   if ($("configUsageSearch").value.trim()) params.set("config_search", $("configUsageSearch").value.trim());
   return params;
-}
-
-function canReuseConfigUsageTop6(page = state.configUsagePage) {
-  return $("recordsDrawer").open
-    && state.activeRecordTab === "configs"
-    && page === 1
-    && !$("configUsageSearch").value.trim();
 }
 
 async function loadDetailData({
@@ -1056,11 +967,9 @@ async function loadDetailData({
   refreshOptions = false,
   targetPage = null,
   expectedTab = null,
-  reuseConfigUsage = false,
 } = {}) {
   const tab = state.activeRecordTab || "connections";
   if (expectedTab && tab !== expectedTab) return;
-  if (reuseConfigUsage && tab === "configs") return;
   if (state.detailsLoading && !force) return;
   if (state.detailController) state.detailController.abort();
   const controller = new AbortController();
@@ -1073,10 +982,9 @@ async function loadDetailData({
     if (tab === "configs") {
       const page = targetPage != null ? targetPage : state.configUsagePage;
       const path = `/api/config-usage?${configUsageQuery(page)}`;
-      const isUnfilteredFirstPage = page === 1 && !$("configUsageSearch").value.trim();
       tasks.push(
         api(path, { signal: controller.signal, withMeta: true }).then((result) => ({
-          kind: "configs", path, isUnfilteredFirstPage, ...result,
+          kind: "configs", path, ...result,
         })),
       );
     } else if (tab === "clients") {
@@ -1124,16 +1032,6 @@ async function loadDetailData({
           renderConfigUsage(res.data);
           state.renderedKeys.configUsage = res.path;
         }
-        if (res.isUnfilteredFirstPage) {
-          const items = res.data && Array.isArray(res.data.items) ? res.data.items : [];
-          if (!res.notModified || state.renderedKeys.configs !== res.path) {
-            renderConfigChart(items);
-            state.renderedKeys.configs = res.path;
-          }
-          if (state.lastDashboardSnapshots.rangeKey === rangeKey) {
-            state.lastDashboardSnapshots.configs = { items: items.slice(0, 6) };
-          }
-        }
       } else if (res.kind === "options") {
         if (!res.notModified || state.renderedKeys.options !== res.path) {
           renderOptions(res.data, res.rangeKey);
@@ -1146,7 +1044,7 @@ async function loadDetailData({
     const failed = results
       .filter((item) => item.status === "rejected" && !isCancelledError(item.reason))
       .map((item) => item.reason);
-    if (failed.length && !failed.some((error) => error && error.unauthorized)) {
+    if (failed.length && !failed.some((error) => error?.unauthorized)) {
       toast(failureMessage(failed[0]));
     }
   } finally {
@@ -1155,112 +1053,6 @@ async function loadDetailData({
       state.detailController = null;
     }
   }
-}
-
-function slowPanelTtlForRange(range) {
-  return range === "1h" || range === "6h" ? slowPanelTtlShort : slowPanelTtlLong;
-}
-
-function broadcastDashboardSnapshot(rangeKey, at) {
-  if (!syncChannel || document.hidden || isUnauthenticatedLocked()) return;
-  const snap = state.lastDashboardSnapshots;
-  if (snap.rangeKey !== rangeKey) return;
-  try {
-    syncChannel.postMessage({
-      type: "dashboard-snapshot",
-      sender: tabId,
-      at,
-      range: state.range,
-      customStart: state.customStart,
-      customEnd: state.customEnd,
-      rangeKey,
-      panels: {
-        summary: snap.summary,
-        series: snap.series,
-        destinations: snap.destinations,
-        activity: snap.activity,
-        flow: snap.flow,
-        configs: snap.configs,
-      },
-      slowTimestamps: {
-        activityAt: state.slowPanelCache.activityAt,
-        flowAt: state.slowPanelCache.flowAt,
-        destinationsAt: state.slowPanelCache.destinationsAt,
-      },
-    });
-  } catch (_ignored) {}
-}
-
-function applySharedDashboardSnapshot(message) {
-  if (!message || message.type !== "dashboard-snapshot" || message.sender === tabId) return;
-  if (!state.bootReady || isUnauthenticatedLocked()) return;
-  if (message.range !== state.range) return;
-  if (state.range === "custom" && (message.customStart !== state.customStart || message.customEnd !== state.customEnd)) return;
-  const at = Number(message.at);
-  if (!Number.isFinite(at) || at <= state.lastDashboardAt) return;
-  const panels = message.panels && typeof message.panels === "object" ? message.panels : null;
-  if (!panels) return;
-  const rangeKey = timeParams().toString();
-  if (message.rangeKey && message.rangeKey !== rangeKey) return;
-  state.lastDashboardAt = at;
-  state.consecutiveFailures = 0;
-  if (state.slowPanelCache.rangeKey !== rangeKey) {
-    state.slowPanelCache = { rangeKey, activityAt: 0, flowAt: 0, destinationsAt: 0 };
-  }
-  const slow = message.slowTimestamps && typeof message.slowTimestamps === "object" ? message.slowTimestamps : {};
-  state.slowPanelCache.activityAt = Math.max(state.slowPanelCache.activityAt, Number(slow.activityAt) || 0);
-  state.slowPanelCache.flowAt = Math.max(state.slowPanelCache.flowAt, Number(slow.flowAt) || 0);
-  state.slowPanelCache.destinationsAt = Math.max(state.slowPanelCache.destinationsAt, Number(slow.destinationsAt) || 0);
-  if (state.lastDashboardSnapshots.rangeKey !== rangeKey) {
-    state.lastDashboardSnapshots = { rangeKey, summary: null, series: null, destinations: null, activity: null, flow: null, configs: null };
-  }
-  const syncMarker = `sync:${rangeKey}:${at}`;
-  if (panels.summary && typeof panels.summary === "object") {
-    state.lastDashboardSnapshots.summary = panels.summary;
-    renderSummary(panels.summary);
-    state.renderedKeys.summary = syncMarker;
-  }
-  if (panels.series && typeof panels.series === "object") {
-    state.lastDashboardSnapshots.series = panels.series;
-    cancelHoverFrame();
-    state.chartHover = null;
-    $("chartTooltip").hidden = true;
-    drawTrafficChart(panels.series.points);
-    state.renderedKeys.series = syncMarker;
-  }
-  if (panels.destinations && typeof panels.destinations === "object") {
-    state.lastDashboardSnapshots.destinations = panels.destinations;
-    renderDestinations(panels.destinations.items);
-    state.renderedKeys.destinations = syncMarker;
-  }
-  if (panels.configs && typeof panels.configs === "object") {
-    state.lastDashboardSnapshots.configs = panels.configs;
-    renderConfigChart(panels.configs.items);
-    state.renderedKeys.configs = syncMarker;
-  }
-  if (panels.activity && typeof panels.activity === "object") {
-    state.lastDashboardSnapshots.activity = panels.activity;
-    renderHeatmap(panels.activity.cells);
-    state.renderedKeys.activity = syncMarker;
-  }
-  if (panels.flow && typeof panels.flow === "object") {
-    state.lastDashboardSnapshots.flow = panels.flow;
-    renderFlow(panels.flow.items);
-    state.renderedKeys.flow = syncMarker;
-  }
-  // 从标签略微延后下一次定时，使多标签自然收敛为单主轮询并在主标签关闭后自动接管。
-  if (canAutoPoll() && !state.dashboardLoading) {
-    const followerOffset = 1500 + Math.floor(Math.random() * 3000);
-    startRefreshTimer(state.refreshInterval + followerOffset);
-  }
-}
-
-if (syncChannel) {
-  syncChannel.addEventListener("message", (event) => {
-    try {
-      applySharedDashboardSnapshot(event.data);
-    } catch (_ignored) {}
-  });
 }
 
 async function loadDashboard(showNotice = false, { force = false } = {}) {
@@ -1275,162 +1067,85 @@ async function loadDashboard(showNotice = false, { force = false } = {}) {
   try {
     const query = timeParams();
     const rangeKey = query.toString();
-    const rangeChanged = state.slowPanelCache.rangeKey !== rangeKey;
-    if (rangeChanged) {
-      state.slowPanelCache = { rangeKey, activityAt: 0, flowAt: 0, destinationsAt: 0 };
-      state.lastDashboardSnapshots = { rangeKey, summary: null, series: null, destinations: null, activity: null, flow: null, configs: null };
-    }
-    const now = Date.now();
-    const slowTtl = slowPanelTtlForRange(state.range);
-    const shouldFetchDestinations = force || rangeChanged || (now - state.slowPanelCache.destinationsAt >= slowTtl);
-    const shouldFetchActivity = force || rangeChanged || (now - state.slowPanelCache.activityAt >= slowTtl);
-    const shouldFetchFlow = force || rangeChanged || (now - state.slowPanelCache.flowAt >= slowTtl);
-    const reuseConfigsForTab = canReuseConfigUsageTop6();
+    const rangeChanged = state.lastRangeKey !== rangeKey;
+    state.lastRangeKey = rangeKey;
 
-    const summaryPath = `/api/summary?${query}`;
-    const seriesPath = `/api/timeseries?${query}`;
-    const destinationsPath = `/api/top-destinations?${query}`;
     const activityQuery = new URLSearchParams(query);
     activityQuery.set("timezone_offset", String(new Date().getTimezoneOffset()));
-    const activityPath = `/api/activity?${activityQuery}`;
-    const flowPath = `/api/traffic-flow?${query}`;
     const configQuery = new URLSearchParams(query);
     configQuery.set("page", "1");
-    configQuery.set("limit", reuseConfigsForTab ? "50" : "6");
-    const configsPath = `/api/config-usage?${configQuery}`;
+    configQuery.set("limit", "6");
+
+    const requests = [
+      { key: "summary", path: `/api/summary?${query}` },
+      { key: "series", path: `/api/timeseries?${query}` },
+      { key: "configs", path: `/api/config-usage?${configQuery}` },
+      { key: "destinations", path: `/api/top-destinations?${query}` },
+      { key: "activity", path: `/api/activity?${activityQuery}` },
+      { key: "flow", path: `/api/traffic-flow?${query}` },
+    ];
 
     const signal = controller.signal;
-    const requests = [
-      { key: "summary", path: summaryPath },
-      { key: "series", path: seriesPath },
-      { key: "configs", path: configsPath },
-    ];
-    if (shouldFetchDestinations) requests.push({ key: "destinations", path: destinationsPath });
-    if (shouldFetchActivity) requests.push({ key: "activity", path: activityPath });
-    if (shouldFetchFlow) requests.push({ key: "flow", path: flowPath });
-
     const settled = await Promise.allSettled(
       requests.map((item) => api(item.path, { signal, withMeta: true })),
     );
     if (requestId !== state.dashboardRequestId || signal.aborted) {
       return { ok: true, unauthorized: false, retryAfterMs: 0, cancelled: true };
     }
-    const byKey = new Map();
-    requests.forEach((item, index) => {
-      byKey.set(item.key, { path: item.path, result: settled[index] });
-    });
+    const byKey = new Map(requests.map((item, index) => [item.key, { path: item.path, result: settled[index] }]));
 
-    const completedAt = Date.now();
-    const summaryEntry = byKey.get("summary");
-    if (summaryEntry && summaryEntry.result.status === "fulfilled") {
-      const { data, notModified } = summaryEntry.result.value;
-      if (data && typeof data === "object") {
-        state.lastDashboardSnapshots.summary = data;
-        if (!notModified || state.renderedKeys.summary !== summaryEntry.path) {
-          renderSummary(data);
-          state.renderedKeys.summary = summaryEntry.path;
-        }
+    const applyPanel = (key, renderFn) => {
+      const entry = byKey.get(key);
+      if (entry.result.status !== "fulfilled") return;
+      const { data, notModified } = entry.result.value;
+      if (!notModified || state.renderedKeys[key] !== entry.path) {
+        renderFn(data);
+        state.renderedKeys[key] = entry.path;
       }
-    }
-    const seriesEntry = byKey.get("series");
-    if (seriesEntry && seriesEntry.result.status === "fulfilled") {
-      const { data, notModified } = seriesEntry.result.value;
-      const points = data && Array.isArray(data.points) ? data.points : [];
-      state.lastDashboardSnapshots.series = { points };
-      if (!notModified || state.renderedKeys.series !== seriesEntry.path) {
-        cancelHoverFrame();
-        state.chartHover = null;
-        $("chartTooltip").hidden = true;
-        drawTrafficChart(points);
-        state.renderedKeys.series = seriesEntry.path;
-      }
-    }
-    const destinationsEntry = byKey.get("destinations");
-    if (destinationsEntry && destinationsEntry.result.status === "fulfilled") {
-      const { data, notModified } = destinationsEntry.result.value;
-      const items = data && Array.isArray(data.items) ? data.items : [];
-      state.slowPanelCache.destinationsAt = completedAt;
-      state.lastDashboardSnapshots.destinations = { items };
-      if (!notModified || state.renderedKeys.destinations !== destinationsEntry.path) {
-        renderDestinations(items);
-        state.renderedKeys.destinations = destinationsEntry.path;
-      }
-    }
-    let reusedConfigUsage = false;
-    const configsEntry = byKey.get("configs");
-    if (configsEntry && configsEntry.result.status === "fulfilled") {
-      const { data, notModified } = configsEntry.result.value;
-      const items = data && Array.isArray(data.items) ? data.items : [];
-      state.lastDashboardSnapshots.configs = { items: items.slice(0, 6) };
-      if (!notModified || state.renderedKeys.configs !== configsEntry.path) {
-        renderConfigChart(items);
-        state.renderedKeys.configs = configsEntry.path;
-      }
-      if (reuseConfigsForTab && canReuseConfigUsageTop6()) {
-        if (!notModified || state.renderedKeys.configUsage !== configsEntry.path) {
-          renderConfigUsage(data);
-          state.renderedKeys.configUsage = configsEntry.path;
-        }
-        reusedConfigUsage = true;
-      }
-    }
-    const activityEntry = byKey.get("activity");
-    if (activityEntry && activityEntry.result.status === "fulfilled") {
-      const { data, notModified } = activityEntry.result.value;
-      const cells = data && Array.isArray(data.cells) ? data.cells : [];
-      state.slowPanelCache.activityAt = completedAt;
-      state.lastDashboardSnapshots.activity = { cells };
-      if (!notModified || state.renderedKeys.activity !== activityEntry.path) {
-        renderHeatmap(cells);
-        state.renderedKeys.activity = activityEntry.path;
-      }
-    }
-    const flowEntry = byKey.get("flow");
-    if (flowEntry && flowEntry.result.status === "fulfilled") {
-      const { data, notModified } = flowEntry.result.value;
-      const items = data && Array.isArray(data.items) ? data.items : [];
-      state.slowPanelCache.flowAt = completedAt;
-      state.lastDashboardSnapshots.flow = { items };
-      if (!notModified || state.renderedKeys.flow !== flowEntry.path) {
-        renderFlow(items);
-        state.renderedKeys.flow = flowEntry.path;
-      }
-    }
+    };
+
+    applyPanel("summary", (data) => {
+      if (data && typeof data === "object") renderSummary(data);
+    });
+    applyPanel("series", (data) => {
+      cancelHoverFrame();
+      state.chartHover = null;
+      $("chartTooltip").hidden = true;
+      drawTrafficChart(Array.isArray(data?.points) ? data.points : []);
+    });
+    applyPanel("destinations", (data) => renderDestinations(Array.isArray(data?.items) ? data.items : []));
+    applyPanel("configs", (data) => renderConfigChart(Array.isArray(data?.items) ? data.items : []));
+    applyPanel("activity", (data) => renderHeatmap(Array.isArray(data?.cells) ? data.cells : []));
+    applyPanel("flow", (data) => renderFlow(Array.isArray(data?.items) ? data.items : []));
 
     const errors = settled
       .filter((item) => item.status === "rejected" && !isCancelledError(item.reason))
       .map((item) => item.reason);
-    const hasUnauthorized = errors.some((error) => error && error.unauthorized);
-    const retryAfterMs = errors.reduce(
-      (maxMs, error) => Math.max(maxMs, Number(error && error.retryAfterMs) || 0),
-      0,
-    );
-    if (hasUnauthorized) {
+    if (errors.some((error) => error?.unauthorized)) {
       return { ok: false, unauthorized: true, retryAfterMs: 0, cancelled: false };
     }
     if (errors.length === settled.length) {
       const message = failureMessage(errors[0]);
       setServiceHealth(message);
       if (showNotice) toast(message);
-      return { ok: false, unauthorized: false, retryAfterMs, cancelled: false };
+      return { ok: false, unauthorized: false, retryAfterMs: errors[0]?.retryAfterMs || 0, cancelled: false };
     }
-    state.lastDashboardAt = completedAt;
+    state.lastDashboardAt = Date.now();
     if (errors.length > 0) {
-      if (!summaryEntry || summaryEntry.result.status !== "fulfilled") {
+      if (byKey.get("summary").result.status !== "fulfilled") {
         setServiceHealth(failureMessage(errors[0]));
       }
       if (showNotice) toast(`部分数据加载失败：${failureMessage(errors[0])}`);
-    } else {
-      broadcastDashboardSnapshot(rangeKey, completedAt);
-      if (showNotice) toast("数据已刷新");
+    } else if (showNotice) {
+      toast("数据已刷新");
     }
     if ($("recordsDrawer").open && requestId === state.dashboardRequestId) {
       await loadDetailData({
         force,
         refreshOptions: rangeChanged || (showNotice && force),
-        reuseConfigUsage: reusedConfigUsage,
       });
     }
+    const retryAfterMs = errors.reduce((maxMs, error) => Math.max(maxMs, error?.retryAfterMs || 0), 0);
     return { ok: errors.length === 0, unauthorized: false, retryAfterMs, cancelled: false };
   } finally {
     if (requestId === state.dashboardRequestId) {
@@ -1452,20 +1167,15 @@ async function downloadExport(endpoint, query, format, fallbackPrefix, label, tr
   params.set("format", format);
   const headers = new Headers();
   if (state.token) headers.set("Authorization", `Bearer ${state.token}`);
-  const controller = new AbortController();
-  let timedOut = false;
-  const timer = window.setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, exportTimeout);
   try {
-    let response;
-    try {
-      response = await fetch(`${endpoint}?${params}`, { headers, cache: "no-store", signal: controller.signal });
-    } catch (error) {
-      toast(timedOut ? "导出超时，请缩小时间范围后重试" : failureMessage(error));
-      return;
-    }
+    const { response, body: blob } = await fetchWithTimeout(
+      `${endpoint}?${params}`,
+      { headers },
+      {
+        timeout: exportTimeout,
+        readBody: (resp) => (resp.ok ? resp.blob() : null),
+      },
+    );
     if (response.status === 401) {
       handleUnauthorized();
       toast("访问令牌无效");
@@ -1485,13 +1195,6 @@ async function downloadExport(endpoint, query, format, fallbackPrefix, label, tr
     }
     const disposition = response.headers.get("Content-Disposition") || "";
     const name = disposition.match(/filename="([^"]+)"/)?.[1] || `${fallbackPrefix}.${format}`;
-    let blob;
-    try {
-      blob = await response.blob();
-    } catch (error) {
-      toast(timedOut ? "导出超时，请缩小时间范围后重试" : failureMessage(error));
-      return;
-    }
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -1500,21 +1203,41 @@ async function downloadExport(endpoint, query, format, fallbackPrefix, label, tr
     // 延迟释放 ObjectURL，避免大文件或部分浏览器尚未开始读取即失效。
     window.setTimeout(() => URL.revokeObjectURL(url), exportRevokeDelay);
     toast(`已导出 ${label}${format.toUpperCase()}`);
+  } catch (error) {
+    toast(error?.name === "AbortError" ? "导出超时，请缩小时间范围后重试" : failureMessage(error));
   } finally {
-    window.clearTimeout(timer);
     inFlightExports.delete(exportKey);
     if (triggerButton) triggerButton.disabled = false;
   }
 }
 
 let searchTimer = null;
-let usageSearchTimer = null;
-let configUsageSearchTimer = null;
 
-function clearSearchTimers() {
-  if (searchTimer) { window.clearTimeout(searchTimer); searchTimer = null; }
-  if (usageSearchTimer) { window.clearTimeout(usageSearchTimer); usageSearchTimer = null; }
-  if (configUsageSearchTimer) { window.clearTimeout(configUsageSearchTimer); configUsageSearchTimer = null; }
+function clearSearchTimer() {
+  if (searchTimer) {
+    window.clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+}
+
+function resetRangeAndReload(showNotice) {
+  state.page = 1;
+  state.usagePage = 1;
+  state.configUsagePage = 1;
+  state.optionsRangeKey = "";
+  clearSearchTimer();
+  abortDetailRequest();
+  runAction(triggerManualDashboard(showNotice));
+}
+
+function bindDebouncedSearch(id, expectedTab) {
+  $(id).addEventListener("input", () => {
+    clearSearchTimer();
+    searchTimer = window.setTimeout(() => {
+      searchTimer = null;
+      runAction(loadDetailData({ force: true, refreshOptions: false, targetPage: 1, expectedTab }));
+    }, 280);
+  });
 }
 
 $("range").addEventListener("change", () => {
@@ -1522,13 +1245,7 @@ $("range").addEventListener("change", () => {
   $("customRange").hidden = nextRange !== "custom";
   if (nextRange === "custom") return;
   state.range = nextRange;
-  state.page = 1;
-  state.usagePage = 1;
-  state.configUsagePage = 1;
-  state.optionsRangeKey = "";
-  clearSearchTimers();
-  abortDetailRequest();
-  runAction(triggerManualDashboard(false));
+  resetRangeAndReload(false);
 });
 $("applyRange").addEventListener("click", () => {
   const start = $("rangeStart").value;
@@ -1539,74 +1256,48 @@ $("applyRange").addEventListener("click", () => {
   state.range = "custom";
   state.customStart = start;
   state.customEnd = end;
-  state.page = 1;
-  state.usagePage = 1;
-  state.configUsagePage = 1;
-  state.optionsRangeKey = "";
-  clearSearchTimers();
-  abortDetailRequest();
-  runAction(triggerManualDashboard(true));
+  resetRangeAndReload(true);
 });
 $("refresh").addEventListener("click", () => runAction(triggerManualDashboard(true)));
 $("protocol").addEventListener("change", () => runAction(loadDetailData({ force: true, refreshOptions: false, targetPage: 1, expectedTab: "connections" })));
 $("status").addEventListener("change", () => runAction(loadDetailData({ force: true, refreshOptions: false, targetPage: 1, expectedTab: "connections" })));
-$("search").addEventListener("input", () => {
-  window.clearTimeout(searchTimer);
-  searchTimer = window.setTimeout(() => {
-    searchTimer = null;
-    runAction(loadDetailData({ force: true, refreshOptions: false, targetPage: 1, expectedTab: "connections" }));
-  }, 280);
+bindDebouncedSearch("search", "connections");
+bindDebouncedSearch("usageSearch", "clients");
+bindDebouncedSearch("configUsageSearch", "configs");
+[
+  ["prevPage", "nextPage", "page", "pages", "connections"],
+  ["usagePrevPage", "usageNextPage", "usagePage", "usagePages", "clients"],
+  ["configUsagePrevPage", "configUsageNextPage", "configUsagePage", "configUsagePages", "configs"],
+].forEach(([prevId, nextId, pageKey, pagesKey, expectedTab]) => {
+  $(prevId).addEventListener("click", () => {
+    if (state[pageKey] > 1) runAction(loadDetailData({ force: true, refreshOptions: false, targetPage: state[pageKey] - 1, expectedTab }));
+  });
+  $(nextId).addEventListener("click", () => {
+    if (state[pageKey] < state[pagesKey]) runAction(loadDetailData({ force: true, refreshOptions: false, targetPage: state[pageKey] + 1, expectedTab }));
+  });
 });
-$("usageSearch").addEventListener("input", () => {
-  window.clearTimeout(usageSearchTimer);
-  usageSearchTimer = window.setTimeout(() => {
-    usageSearchTimer = null;
-    runAction(loadDetailData({ force: true, refreshOptions: false, targetPage: 1, expectedTab: "clients" }));
-  }, 280);
+[
+  ["exportCsv", "/api/export", connectionQuery, "csv", "sing-box-audit", ""],
+  ["exportJson", "/api/export", connectionQuery, "json", "sing-box-audit", ""],
+  ["usageExportCsv", "/api/usage-export", usageQuery, "csv", "sing-box-audit-usage", "IP / 配置用量 "],
+  ["usageExportJson", "/api/usage-export", usageQuery, "json", "sing-box-audit-usage", "IP / 配置用量 "],
+  ["configUsageExportCsv", "/api/config-usage-export", configUsageQuery, "csv", "sing-box-audit-config-usage", "配置文件用量 "],
+  ["configUsageExportJson", "/api/config-usage-export", configUsageQuery, "json", "sing-box-audit-config-usage", "配置文件用量 "],
+].forEach(([id, endpoint, queryFn, format, prefix, label]) => {
+  $(id).addEventListener("click", (event) => runAction(downloadExport(endpoint, queryFn(), format, prefix, label, event.currentTarget)));
 });
-$("configUsageSearch").addEventListener("input", () => {
-  window.clearTimeout(configUsageSearchTimer);
-  configUsageSearchTimer = window.setTimeout(() => {
-    configUsageSearchTimer = null;
-    runAction(loadDetailData({ force: true, refreshOptions: false, targetPage: 1, expectedTab: "configs" }));
-  }, 280);
-});
-$("prevPage").addEventListener("click", () => {
-  if (state.page > 1) runAction(loadDetailData({ force: true, refreshOptions: false, targetPage: state.page - 1, expectedTab: "connections" }));
-});
-$("nextPage").addEventListener("click", () => {
-  if (state.page < state.pages) runAction(loadDetailData({ force: true, refreshOptions: false, targetPage: state.page + 1, expectedTab: "connections" }));
-});
-$("usagePrevPage").addEventListener("click", () => {
-  if (state.usagePage > 1) runAction(loadDetailData({ force: true, refreshOptions: false, targetPage: state.usagePage - 1, expectedTab: "clients" }));
-});
-$("usageNextPage").addEventListener("click", () => {
-  if (state.usagePage < state.usagePages) runAction(loadDetailData({ force: true, refreshOptions: false, targetPage: state.usagePage + 1, expectedTab: "clients" }));
-});
-$("configUsagePrevPage").addEventListener("click", () => {
-  if (state.configUsagePage > 1) runAction(loadDetailData({ force: true, refreshOptions: false, targetPage: state.configUsagePage - 1, expectedTab: "configs" }));
-});
-$("configUsageNextPage").addEventListener("click", () => {
-  if (state.configUsagePage < state.configUsagePages) runAction(loadDetailData({ force: true, refreshOptions: false, targetPage: state.configUsagePage + 1, expectedTab: "configs" }));
-});
-$("exportCsv").addEventListener("click", (event) => runAction(downloadExport("/api/export", connectionQuery(), "csv", "sing-box-audit", "", event.currentTarget)));
-$("exportJson").addEventListener("click", (event) => runAction(downloadExport("/api/export", connectionQuery(), "json", "sing-box-audit", "", event.currentTarget)));
-$("usageExportCsv").addEventListener("click", (event) => runAction(downloadExport("/api/usage-export", usageQuery(), "csv", "sing-box-audit-usage", "IP / 配置用量 ", event.currentTarget)));
-$("usageExportJson").addEventListener("click", (event) => runAction(downloadExport("/api/usage-export", usageQuery(), "json", "sing-box-audit-usage", "IP / 配置用量 ", event.currentTarget)));
-$("configUsageExportCsv").addEventListener("click", (event) => runAction(downloadExport("/api/config-usage-export", configUsageQuery(), "csv", "sing-box-audit-config-usage", "配置文件用量 ", event.currentTarget)));
-$("configUsageExportJson").addEventListener("click", (event) => runAction(downloadExport("/api/config-usage-export", configUsageQuery(), "json", "sing-box-audit-config-usage", "配置文件用量 ", event.currentTarget)));
 $("recordsDrawer").addEventListener("toggle", () => {
   if ($("recordsDrawer").open) {
     runAction(loadDetailData({ force: true, refreshOptions: false }));
   } else {
-    clearSearchTimers();
+    clearSearchTimer();
     abortDetailRequest();
   }
 });
 document.querySelectorAll("[data-record-tab]").forEach((button) => button.addEventListener("click", () => {
   const nextTab = button.dataset.recordTab;
   state.activeRecordTab = nextTab;
-  clearSearchTimers();
+  clearSearchTimer();
   abortDetailRequest();
   document.querySelectorAll("[data-record-tab]").forEach((item) => {
     const selected = item === button;
@@ -1614,9 +1305,7 @@ document.querySelectorAll("[data-record-tab]").forEach((button) => button.addEve
     item.setAttribute("aria-selected", String(selected));
   });
   document.querySelectorAll("[data-record-panel]").forEach((panel) => {
-    const selected = panel.dataset.recordPanel === nextTab;
-    panel.hidden = !selected;
-    panel.classList.toggle("active", selected);
+    panel.hidden = panel.dataset.recordPanel !== nextTab;
   });
   if ($("recordsDrawer").open) runAction(loadDetailData({ force: true, refreshOptions: false }));
 }));
@@ -1661,20 +1350,22 @@ $("tokenForm").addEventListener("submit", async (event) => {
   const token = $("tokenInput").value.trim();
   const submitButton = $("tokenForm").querySelector('button[type="submit"]');
   authSubmitting = true;
-  if (submitButton) submitButton.disabled = true;
+  submitButton.disabled = true;
   try {
-    const { response, body } = await fetchJsonWithTimeout("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token }),
-    });
+    const { response, body } = await fetchWithTimeout(
+      "/api/auth",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      },
+      { readBody: readJsonSafely },
+    );
     if (response.status === 429) {
-      const message = body && typeof body === "object" && body.message
-        ? body.message
-        : "尝试次数过多，请稍后再试";
-      throw new Error(message);
+      throw new Error(body?.message || "尝试次数过多，请稍后再试");
     }
     if (!response.ok) throw new Error("访问令牌无效，请重新输入");
+    if (!body || body.ok !== true) throw new Error("审计服务返回了无效数据");
     if (state.token !== token) {
       clearEtagCache();
       resetPanelCaches();
@@ -1690,12 +1381,14 @@ $("tokenForm").addEventListener("submit", async (event) => {
     $("tokenError").textContent = failureMessage(error);
   } finally {
     authSubmitting = false;
-    if (submitButton) submitButton.disabled = false;
+    submitButton.disabled = false;
   }
 });
+
+let chartResizeTimer = null;
 window.addEventListener("resize", () => {
-  clearTimeout(window.__chartResize);
-  window.__chartResize = setTimeout(() => { drawTrafficChart(); renderFlow(); }, 120);
+  window.clearTimeout(chartResizeTimer);
+  chartResizeTimer = window.setTimeout(() => { drawTrafficChart(); renderFlow(); }, 120);
 });
 
 async function boot() {
@@ -1705,28 +1398,7 @@ async function boot() {
   $("rangeEnd").value = localInputValue(now);
   state.customStart = $("rangeStart").value;
   state.customEnd = $("rangeEnd").value;
-  let outcome = { ok: false, unauthorized: false, retryAfterMs: 0, cancelled: false };
-  const started = Date.now();
-  try {
-    const healthOutcome = await ensureHealthLoaded();
-    state.bootReady = true;
-    if (healthOutcome.unauthorized) return;
-    outcome = await loadDashboard(false, { force: true });
-  } catch (error) {
-    state.bootReady = true;
-    outcome = {
-      ok: false,
-      unauthorized: Boolean(error && error.unauthorized),
-      retryAfterMs: Number(error && error.retryAfterMs) || 0,
-      cancelled: false,
-    };
-    if (!outcome.unauthorized) {
-      const message = failureMessage(error);
-      setServiceHealth(message);
-      toast(message);
-    }
-  }
-  scheduleNextRefresh(outcome, Date.now() - started);
+  await runDashboardCycle({ force: true, toastOnError: true, markBootReady: true });
 }
 
 runAction(boot());

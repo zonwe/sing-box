@@ -10,7 +10,6 @@
   --primary: #3568d4;
   --primary-dark: #2855b5;
   --secondary: #3a9de0;
-  --indigo: #6d68d8;
   --orange: #ef9b3d;
   --danger: #d65d64;
   --radius: 16px;
@@ -54,7 +53,6 @@ button, select, summary { cursor: pointer; }
 .brand-divider { width: 1px; height: 26px; background: var(--line-strong); }
 .top-actions, .filters { display: flex; align-items: center; gap: 9px; }
 .custom-range { display: flex; align-items: flex-end; gap: 8px; }
-.custom-range[hidden] { display: none; }
 .custom-range label { display: grid; gap: 3px; color: var(--muted); font-size: 10px; }
 .custom-range input { min-width: 178px; width: 178px; height: 36px; }
 .range-label { color: var(--muted); font-size: 12px; }
@@ -206,7 +204,6 @@ h2 { font-size: 17px; }
 .tab-button.active { color: var(--primary); background: rgba(53, 104, 212, .09); }
 .record-panel { padding-top: 8px; }
 .records-heading { min-height: 70px; padding: 13px 18px; display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; border-bottom: 1px solid var(--line); }
-.record-panel[hidden] { display: none; }
 .table-wrap { width: 100%; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; min-width: 1120px; }
 .config-usage-table { min-width: 1080px; }
