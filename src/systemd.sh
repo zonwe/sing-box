@@ -2,6 +2,24 @@
 [[ $is_systemd ]] || is_systemd=$(type -P systemctl)
 [[ $is_openrc ]] || is_openrc=$(type -P rc-service)
 
+# 检测是否运行在容器环境 (支持 is_systemd_container=1/0 覆盖).
+_systemd_is_container() {
+    case ${is_systemd_container:-} in
+    1) return 0 ;;
+    0) return 1 ;;
+    esac
+    if type -P systemd-detect-virt &>/dev/null && systemd-detect-virt --container &>/dev/null; then
+        return 0
+    fi
+    if [[ -f /.dockerenv || -f /run/.containerenv ]]; then
+        return 0
+    fi
+    if [[ -r /proc/1/environ ]] && grep -qa 'container=' /proc/1/environ 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
 # 读取主机总内存 (MiB), 不可读时回退中配 2048 MiB.
 _systemd_mem_mb() {
     local meminfo=${is_meminfo_file:-/proc/meminfo} mem_kb
@@ -140,9 +158,10 @@ install_service() {
 
 install_service_systemd() {
     local unit_dir=${is_systemd_dir:-/lib/systemd/system}
-    local mem_mb sd_ver unit_start_limit= svc_start_limit=
+    local mem_mb sd_ver unit_start_limit= svc_start_limit= is_container=0
     mem_mb=$(_systemd_mem_mb)
     sd_ver=$(_systemd_major_version)
+    _systemd_is_container && is_container=1
     # systemd >=229 将 StartLimit* 置于 [Unit], CentOS 7 (219) 置于 [Service].
     if ((sd_ver >= 229)); then
         unit_start_limit="StartLimitIntervalSec=60
@@ -154,9 +173,17 @@ StartLimitBurst=10"
     mkdir -p "$unit_dir" 2>/dev/null
     case $1 in
     $is_core)
-        local core_env="$is_core_dir/env"
+        local core_env="$is_core_dir/env" core_sandbox= core_oom=
+        local core_log_dir=${is_log_dir:-/var/log/$is_core}
         is_doc_site=https://sing-box.sagernet.org/
         _systemd_write_go_env "$is_core" "$core_env" "$mem_mb"
+        # 容器环境跳过 mount namespace 沙箱与负值 OOMScoreAdjust, 避免非特权 LXC/OpenVZ 报 226/NAMESPACE.
+        if [[ $is_container == 0 ]]; then
+            core_oom="OOMScoreAdjust=-500"
+            core_sandbox="PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=$is_core_dir $core_log_dir"
+        fi
         cat >"$unit_dir/$is_core.service" <<EOF
 [Unit]
 Description=$is_core_name Service
@@ -179,9 +206,8 @@ TimeoutStopSec=10s
 LimitNPROC=10000
 LimitNOFILE=1048576
 TasksMax=8192
-OOMScoreAdjust=-500
-PrivateTmp=true
-ProtectSystem=full
+${core_oom:+$core_oom}
+${core_sandbox:+$core_sandbox}
 #CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 #AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 
@@ -190,8 +216,15 @@ WantedBy=multi-user.target
 EOF
         ;;
     caddy)
-        local caddy_env="$is_core_dir/caddy.env"
+        local caddy_env="$is_core_dir/caddy.env" caddy_sandbox= caddy_oom=
+        local caddy_dir=${is_caddy_dir:-/etc/caddy}
         _systemd_write_go_env caddy "$caddy_env" "$mem_mb"
+        if [[ $is_container == 0 ]]; then
+            caddy_oom="OOMScoreAdjust=-300"
+            caddy_sandbox="PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=$caddy_dir"
+        fi
         cat >"$unit_dir/caddy.service" <<EOF
 #https://github.com/caddyserver/dist/blob/master/init/caddy.service
 [Unit]
@@ -215,9 +248,8 @@ ${svc_start_limit:+$svc_start_limit}
 TimeoutStopSec=10s
 LimitNPROC=10000
 LimitNOFILE=1048576
-OOMScoreAdjust=-300
-PrivateTmp=true
-ProtectSystem=full
+${caddy_oom:+$caddy_oom}
+${caddy_sandbox:+$caddy_sandbox}
 #AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 [Install]
@@ -225,7 +257,7 @@ WantedBy=multi-user.target
 EOF
         ;;
     $is_audit_name)
-        local python_bin audit_user audit_group audit_caps= cpu_quota mem_high mem_max
+        local python_bin audit_user audit_group audit_caps= cpu_quota mem_high mem_max audit_io= audit_sandbox=
         python_bin=$(type -P python3)
         [[ $python_bin ]] || err "找不到 python3."
         audit_user=${is_audit_user:-$is_audit_name}
@@ -238,19 +270,28 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE"
             audit_user=root
             audit_group=root
         fi
-        # 低配 MemoryMax>=256M 匹配 sqlite_mmap_mb=64, 避免 cgroup v2 页缓存计入触发 OOM.
+        # 低配 MemoryMax>=384M 留足 mmap + 响应缓存 + 快照缓冲空间, 避免 cgroup v2 页缓存触发 OOM.
         if ((mem_mb <= 1024)); then
-            cpu_quota=15%
-            mem_high=128M
-            mem_max=256M
-        elif ((mem_mb <= 4096)); then
-            cpu_quota=25%
+            cpu_quota=30%
             mem_high=192M
             mem_max=384M
-        else
-            cpu_quota=30%
-            mem_high=320M
+        elif ((mem_mb <= 4096)); then
+            cpu_quota=50%
+            mem_high=256M
             mem_max=512M
+        else
+            cpu_quota=75%
+            mem_high=384M
+            mem_max=768M
+        fi
+        if [[ $is_container == 0 ]]; then
+            audit_io="IOSchedulingClass=best-effort
+IOSchedulingPriority=7"
+            audit_sandbox="PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadOnlyPaths=$is_core_dir
+ReadWritePaths=$is_audit_data_dir"
         fi
         cat >"$unit_dir/$is_audit_name.service" <<EOF
 [Unit]
@@ -270,20 +311,16 @@ RestartSec=3s
 ${svc_start_limit:+$svc_start_limit}
 TimeoutStopSec=10s
 Nice=10
-IOSchedulingClass=idle
+${audit_io:+$audit_io}
 CPUQuota=$cpu_quota
 MemoryHigh=$mem_high
 MemoryMax=$mem_max
 OOMScoreAdjust=500
-TasksMax=64
+TasksMax=128
 LimitNOFILE=4096
 UMask=0027
 NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=full
-ProtectHome=true
-ReadOnlyPaths=$is_core_dir
-ReadWritePaths=$is_audit_data_dir
+${audit_sandbox:+$audit_sandbox}
 ${audit_caps:+$audit_caps}
 
 [Install]

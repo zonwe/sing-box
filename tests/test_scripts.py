@@ -1370,7 +1370,7 @@ install_service_openrc sing-box-audit
 '''
         r_low = self.run_bash(
             script, FAKE_SD_VER="252", SD_LOG=sd_log, is_meminfo_file=mem_low,
-            is_nr_open_file=nr_open, is_openrc_hard_limit="unlimited", **base_vars,
+            is_nr_open_file=nr_open, is_openrc_hard_limit="unlimited", is_systemd_container="0", **base_vars,
         )
         self.assertEqual(r_low.returncode, 0, r_low.stderr)
         sb_unit = (unit_dir / "sing-box.service").read_text(encoding="utf-8")
@@ -1379,6 +1379,7 @@ install_service_openrc sing-box-audit
         self.assertIn("OOMScoreAdjust=-500", sb_unit)
         self.assertIn("TasksMax=8192", sb_unit)
         self.assertIn("TimeoutStopSec=10s", sb_unit)
+        self.assertIn("ReadWritePaths=", sb_unit)
         self.assertIn("GOMEMLIMIT=256MiB", (core_dir / "env").read_text(encoding="utf-8"))
 
         # 用户自定义 env 文件在重复安装时不得被覆盖
@@ -1389,13 +1390,16 @@ install_service_openrc sing-box-audit
         self.assertNotIn("Requires=network-online.target", caddy_unit)
         self.assertIn("NoNewPrivileges=true", caddy_unit)
         self.assertIn("OOMScoreAdjust=-300", caddy_unit)
+        self.assertIn("ReadWritePaths=", caddy_unit)
 
         audit_unit = (unit_dir / "sing-box-audit.service").read_text(encoding="utf-8")
-        self.assertIn("CPUQuota=15%", audit_unit)
-        self.assertIn("MemoryHigh=128M", audit_unit)
-        self.assertIn("MemoryMax=256M", audit_unit)
+        self.assertIn("CPUQuota=30%", audit_unit)
+        self.assertIn("MemoryHigh=192M", audit_unit)
+        self.assertIn("MemoryMax=384M", audit_unit)
+        self.assertIn("TasksMax=128", audit_unit)
         self.assertIn("OOMScoreAdjust=500", audit_unit)
-        self.assertIn("IOSchedulingClass=idle", audit_unit)
+        self.assertIn("IOSchedulingClass=best-effort", audit_unit)
+        self.assertIn("IOSchedulingPriority=7", audit_unit)
         self.assertIn("LimitNOFILE=4096", audit_unit)
 
         sd_lines = sd_log.read_text(encoding="utf-8").splitlines()
@@ -1415,16 +1419,31 @@ install_service_openrc sing-box-audit
         mem_high.write_text("MemTotal:       8388608 kB\n", encoding="utf-8")
         r_219 = self.run_bash(
             script, FAKE_SD_VER="219", SD_LOG=sd_log, is_meminfo_file=mem_high,
-            is_nr_open_file=(self.root / "missing-nr"), is_openrc_hard_limit="unlimited", **base_vars,
+            is_nr_open_file=(self.root / "missing-nr"), is_openrc_hard_limit="unlimited",
+            is_systemd_container="0", **base_vars,
         )
         self.assertEqual(r_219.returncode, 0, r_219.stderr)
         self.assertEqual((core_dir / "env").read_text(encoding="utf-8"), "GOMEMLIMIT=999MiB\n")
         audit_219 = (unit_dir / "sing-box-audit.service").read_text(encoding="utf-8")
         self.assertIn("StartLimitInterval=60", audit_219.split("[Service]")[1])
-        self.assertIn("CPUQuota=30%", audit_219)
-        self.assertIn("MemoryHigh=320M", audit_219)
-        self.assertIn("MemoryMax=512M", audit_219)
+        self.assertIn("CPUQuota=75%", audit_219)
+        self.assertIn("MemoryHigh=384M", audit_219)
+        self.assertIn("MemoryMax=768M", audit_219)
         self.assertIn('rc_ulimit="-n 131072"', (init_dir / "sing-box").read_text(encoding="utf-8"))
+
+        # 容器环境跳过 mount namespace 沙箱与负值 OOMScoreAdjust
+        r_ctr = self.run_bash(
+            script, FAKE_SD_VER="252", SD_LOG=sd_log, is_meminfo_file=mem_low,
+            is_nr_open_file=nr_open, is_openrc_hard_limit="unlimited",
+            is_systemd_container="1", **base_vars,
+        )
+        self.assertEqual(r_ctr.returncode, 0, r_ctr.stderr)
+        for unit_name in ("sing-box.service", "caddy.service", "sing-box-audit.service"):
+            text = (unit_dir / unit_name).read_text(encoding="utf-8")
+            self.assertNotIn("ProtectSystem=full", text, unit_name)
+            self.assertNotIn("PrivateTmp=true", text, unit_name)
+            self.assertNotIn("OOMScoreAdjust=-", text, unit_name)
+            self.assertIn("NoNewPrivileges=true", text, unit_name)
 
     def test_log_set_rejects_regex_wildcard_without_jq(self):
         log_src = (ROOT / "src/log.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
