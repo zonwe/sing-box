@@ -34,9 +34,9 @@ warn() {
 # root
 [[ $EUID != 0 ]] && err "当前非 ${yellow}ROOT用户.${none}"
 
-# apt-get, yum, zypper or apk
-cmd=$(type -P apt-get || type -P yum || type -P zypper || type -P apk)
-[[ ! $cmd ]] && err "此脚本仅支持 ${yellow}(Ubuntu or Debian or CentOS or SUSE or Alpine)${none}."
+# apt-get, dnf, yum, zypper or apk
+cmd=$(type -P apt-get || type -P dnf || type -P yum || type -P zypper || type -P apk)
+[[ ! $cmd ]] && err "此脚本仅支持 ${yellow}(Ubuntu or Debian or CentOS or Fedora or SUSE or Alpine)${none}."
 
 # systemd or openrc
 is_systemd=$(type -P systemctl)
@@ -109,7 +109,7 @@ load() {
 
 # Install CA certificates before using verified HTTPS downloads.
 _wget() {
-    [[ $proxy ]] && export https_proxy=$proxy
+    [[ $proxy ]] && export http_proxy=$proxy https_proxy=$proxy
     wget "$@"
 }
 
@@ -132,12 +132,13 @@ msg() {
 
 # show help msg
 show_help() {
-    echo -e "Usage: $0 [-f xxx | -l | --script-update | -p xxx | -v xxx | --no-audit | --audit-listen xxx | --audit-port xxx | -h]"
+    echo -e "Usage: $0 [-f xxx | -l | --script-update | -p xxx | -v xxx | --ip xxx | --no-audit | --audit-listen xxx | --audit-port xxx | -h]"
     echo -e "  -f, --core-file <path>          自定义 $is_core_name 文件路径, e.g., -f /root/$is_core-linux-amd64.tar.gz"
     echo -e "  -l, --local-install             本地获取安装脚本, 使用当前目录"
     echo -e "      --script-update             仅更新已安装的管理脚本, 保留配置和审计数据"
-    echo -e "  -p, --proxy <addr>              使用代理下载, e.g., -p http://127.0.0.1:2333"
+    echo -e "  -p, --proxy <addr>              使用 HTTP/HTTPS 代理下载, e.g., -p http://127.0.0.1:2333"
     echo -e "  -v, --core-version <ver>        自定义 $is_core_name 版本, e.g., -v v1.8.13"
+    echo -e "      --ip <addr>                 手动指定服务器公网 IP (用于离线/多 IP/NAT 环境)"
     echo -e "      --no-audit                  全新安装时不启用流量审计"
     echo -e "      --audit-listen <addr>       审计页面监听地址, 默认 127.0.0.1"
     echo -e "      --audit-port <port>         审计页面端口, 默认 9091"
@@ -187,7 +188,7 @@ install_pkg() {
         msg warn "安装依赖包 >${pkg}"
         local pkg_err
         if ! pkg_err=$($cmd install -y $pkg 2>&1); then
-            [[ $cmd =~ yum ]] && yum install epel-release -y &>/dev/null
+            [[ $cmd =~ (yum|dnf) ]] && $cmd install epel-release -y &>/dev/null
             if [[ $cmd =~ zypper ]]; then
                 $cmd --non-interactive refresh &>/dev/null
             else
@@ -209,7 +210,7 @@ download() {
     local link name tmpfile is_ok expected actual checksum
     case $1 in
     core)
-        [[ ! $is_core_ver ]] && is_core_ver=$(_wget -qO- "https://api.github.com/repos/${is_core_repo}/releases/latest?v=$RANDOM" | grep tag_name | grep -E -o 'v([0-9.]+)')
+        [[ ! $is_core_ver ]] && is_core_ver=$(_wget -qO- "https://api.github.com/repos/${is_core_repo}/releases/latest?v=$RANDOM" | grep tag_name | grep -E -o 'v[0-9]+(\.[0-9]+)+([-+][0-9A-Za-z._+-]+)?' | head -n1)
         [[ $is_core_ver ]] && link="https://github.com/${is_core_repo}/releases/download/${is_core_ver}/${is_core}-${is_core_ver:1}-linux-${is_arch}.tar.gz"
         name=$is_core_name
         tmpfile=$tmpcore
@@ -258,10 +259,80 @@ download() {
     }
 }
 
-# get server ip
+# 校验纯 IPv4 或 IPv6 地址 (不含前缀)
+is_valid_ip() {
+    local value=$1 part i left right count=0
+    local -a groups=()
+    if [[ $value =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        for i in 1 2 3 4; do
+            part=${BASH_REMATCH[$i]}
+            [[ $part == 0?* ]] || ((10#$part > 255)) && return 1
+        done
+        return 0
+    fi
+    if [[ $value == *:* && $value =~ ^[0-9a-fA-F:]+$ ]]; then
+        [[ $value == *:::* ]] && return 1
+        [[ $value == :* && $value != ::* ]] && return 1
+        [[ $value == *: && $value != *:: ]] && return 1
+        if [[ $value == *::* ]]; then
+            left=${value%%::*}
+            right=${value#*::}
+            [[ $right == *::* ]] && return 1
+            if [[ $left ]]; then
+                IFS=: read -r -a groups <<<"$left"
+                for part in "${groups[@]}"; do
+                    [[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+                    ((count++))
+                done
+            fi
+            if [[ $right ]]; then
+                IFS=: read -r -a groups <<<"$right"
+                for part in "${groups[@]}"; do
+                    [[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+                    ((count++))
+                done
+            fi
+            ((count < 8))
+            return $?
+        fi
+        IFS=: read -r -a groups <<<"$value"
+        for part in "${groups[@]}"; do
+            [[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+            ((count++))
+        done
+        ((count == 8))
+        return $?
+    fi
+    return 1
+}
+
+# get server ip (多源回退并支持离线/手动指定)
 get_ip() {
-    ip=$(_wget -4 -qO- https://one.one.one.one/cdn-cgi/trace | awk -F= '$1=="ip"{print $2;exit}')
-    [[ -z $ip ]] && ip=$(_wget -6 -qO- https://one.one.one.one/cdn-cgi/trace | awk -F= '$1=="ip"{print $2;exit}')
+    local candidate fam
+    if [[ $is_server_ip ]]; then
+        ip=$is_server_ip
+        return 0
+    fi
+    [[ $ip ]] && return 0
+    for fam in -4 -6; do
+        candidate=$(_wget "$fam" -qO- -t 2 -T 5 https://one.one.one.one/cdn-cgi/trace 2>/dev/null | awk -F= '$1=="ip"{print $2;exit}' | tr -d '[:space:]')
+        is_valid_ip "$candidate" && { ip=$candidate; return 0; }
+        candidate=$(_wget "$fam" -qO- -t 2 -T 5 https://api.ipify.org 2>/dev/null | tr -d '[:space:]')
+        is_valid_ip "$candidate" && { ip=$candidate; return 0; }
+        candidate=$(_wget "$fam" -qO- -t 2 -T 5 https://ifconfig.me/ip 2>/dev/null | tr -d '[:space:]')
+        is_valid_ip "$candidate" && { ip=$candidate; return 0; }
+    done
+    # 离线/本地安装时回退读取本机全局地址
+    if [[ $local_install || $is_core_file ]]; then
+        if type -P ip &>/dev/null; then
+            candidate=$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')
+            is_valid_ip "$candidate" && { ip=$candidate; return 0; }
+        fi
+        if type -P hostname &>/dev/null; then
+            candidate=$(hostname -I 2>/dev/null | awk '{print $1}')
+            is_valid_ip "$candidate" && { ip=$candidate; return 0; }
+        fi
+    fi
 }
 
 # check background tasks status
@@ -359,16 +430,30 @@ pass_args() {
             ;;
         -p | --proxy)
             [[ -z $2 ]] && {
-                err "($1) 缺少必需参数, 正确使用示例: [$1 http://127.0.0.1:2333 or -p socks5://127.0.0.1:2333]"
+                err "($1) 缺少必需参数, 正确使用示例: [$1 http://127.0.0.1:2333]"
             }
+            if [[ ${2,,} == socks* ]]; then
+                err "wget 不支持 SOCKS 代理, 请使用 HTTP/HTTPS 代理 (例如 http://127.0.0.1:2333)."
+            fi
             proxy=$2
+            shift 2
+            ;;
+        --ip)
+            [[ -z $2 || $2 == -* ]] && {
+                err "($1) 缺少必需参数, 正确使用示例: [$1 203.0.113.10]"
+            }
+            is_valid_ip "$2" || {
+                err "($2) 不是有效的 IPv4 或 IPv6 地址."
+            }
+            ip=$2
+            is_server_ip=$2
             shift 2
             ;;
         -v | --core-version)
             [[ -z $2 ]] && {
                 err "($1) 缺少必需参数, 正确使用示例: [$1 v1.8.13]"
             }
-            is_core_ver=v${2//v/}
+            is_core_ver=v${2#v}
             shift 2
             ;;
         -h | --help)
@@ -638,7 +723,7 @@ main() {
 
     # get server ip.
     [[ ! $ip ]] && {
-        msg err "获取服务器 IP 失败."
+        msg err "获取服务器 IP 失败 (可通过 --ip <addr> 手动指定)."
         exit_and_del_tmpdir
     }
 

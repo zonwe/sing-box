@@ -159,7 +159,7 @@ Usage: sing-box [options]... [args]...
 
 管理:
    un, uninstall                                   卸载
-   u, update [core | sh | caddy] [ver]             更新
+   u, update [core | sh | caddy] [ver] [--force]   更新 (核心跨版本可加 --force 跳过旧配置检查)
    U, update.sh                                    更新脚本
    s, status                                       运行状态
    start, stop, restart [caddy | audit]            启动, 停止, 重启

@@ -121,12 +121,17 @@ msg_ul() {
     echo -e "\e[4m$@\e[0m"
 }
 
-# pause
+# pause (等待人工输入前临时释放 CLI 全局锁, 避免阻塞其他管理终端)
 pause() {
+    local cli_was_locked=$is_cli_locked
+    [[ $cli_was_locked ]] && _cli_unlock
     echo
     echo -ne "按 $(_green Enter 回车键) 继续, 或按 $(_red Ctrl + C) 取消."
     read -rs -d $'\n'
     echo
+    if [[ $cli_was_locked ]]; then
+        _cli_lock || return 1
+    fi
 }
 
 get_uuid() {
@@ -134,11 +139,22 @@ get_uuid() {
 }
 
 get_ip() {
+    local candidate fam
+    if [[ $is_server_ip ]]; then
+        ip=$is_server_ip
+        return
+    fi
     [[ $ip || $is_no_auto_tls || $is_gen || $is_dont_get_ip ]] && return
-    ip=$(_wget -4 -qO- https://one.one.one.one/cdn-cgi/trace | awk -F= '$1=="ip"{print $2;exit}')
-    [[ ! $ip ]] && ip=$(_wget -6 -qO- https://one.one.one.one/cdn-cgi/trace | awk -F= '$1=="ip"{print $2;exit}')
+    for fam in -4 -6; do
+        candidate=$(_wget "$fam" -qO- -t 2 -T 5 https://one.one.one.one/cdn-cgi/trace 2>/dev/null | awk -F= '$1=="ip"{print $2;exit}' | tr -d '[:space:]')
+        [[ $candidate =~ ^[0-9.]+$ || $candidate =~ ^[0-9a-fA-F:]+$ ]] && { ip=$candidate; return; }
+        candidate=$(_wget "$fam" -qO- -t 2 -T 5 https://api.ipify.org 2>/dev/null | tr -d '[:space:]')
+        [[ $candidate =~ ^[0-9.]+$ || $candidate =~ ^[0-9a-fA-F:]+$ ]] && { ip=$candidate; return; }
+        candidate=$(_wget "$fam" -qO- -t 2 -T 5 https://ifconfig.me/ip 2>/dev/null | tr -d '[:space:]')
+        [[ $candidate =~ ^[0-9.]+$ || $candidate =~ ^[0-9a-fA-F:]+$ ]] && { ip=$candidate; return; }
+    done
     [[ ! $ip ]] && {
-        err "获取服务器 IP 失败.."
+        err "获取服务器 IP 失败 (可设置环境变量 is_server_ip=<addr> 手动指定).."
     }
 }
 
@@ -185,13 +201,13 @@ is_test() {
         fi
         ;;
     port_used)
-        [[ $(is_port_used "$2") && ! $is_cant_test_port ]] && echo ok
+        [[ $(is_port_used "$2" "$3") && ! $is_cant_test_port ]] && echo ok
         ;;
     domain)
         [[ $2 =~ ^[[:alnum:]_][[:alnum:]_.-]*\.[[:alnum:]_]+$ ]] && printf '%s\n' "$2"
         ;;
     path)
-        [[ $2 =~ ^/[[:alnum:]_][[:alnum:]_/-]*[[:alnum:]_]$ ]] && printf '%s\n' "$2"
+        [[ $2 =~ ^/([[:alnum:]_.~/-]*[[:alnum:]_.~-])?$ && $2 != *..* && $2 != *//* ]] && printf '%s\n' "$2"
         ;;
     uuid)
         [[ ${2,,} =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] && printf '%s\n' "$2"
@@ -200,23 +216,50 @@ is_test() {
 
 }
 
+# 按协议分别采集本地监听端口 (仅取本地地址列, 避免远端地址或进程名误匹配).
+_extract_listen_ports() {
+    local col=$1
+    awk -v c="$col" '{
+        addr = $c
+        if (addr == "" || addr == "-") next
+        if (match(addr, /:[0-9]+$/)) {
+            p = substr(addr, RSTART + 1, RLENGTH - 1)
+            print p
+        }
+    }' | sort -nu
+}
+
 is_port_used() {
-    local target=$1 normalized
-    if [[ ! $is_used_port ]]; then
-        if [[ $(type -P netstat) ]]; then
-            is_used_port=$(netstat -tunlp 2>/dev/null | sed -n 's/.*:\([0-9][0-9]*\).*/\1/p' | sort -nu)
-        elif [[ $(type -P ss) ]]; then
-            is_used_port=$(ss -tunlp 2>/dev/null | sed -n 's/.*:\([0-9][0-9]*\).*/\1/p' | sort -nu)
+    local target=$1 proto=${2:-all} normalized=
+    if [[ ! $is_used_tcp_port || ! $is_used_udp_port ]]; then
+        if type -P ss &>/dev/null || declare -F ss >/dev/null; then
+            is_used_tcp_port=$(ss -H -tlnp 2>/dev/null | _extract_listen_ports 4)
+            is_used_udp_port=$(ss -H -ulnp 2>/dev/null | _extract_listen_ports 4)
+        elif type -P netstat &>/dev/null || declare -F netstat >/dev/null; then
+            is_used_tcp_port=$(netstat -tlnp 2>/dev/null | awk 'NR>2' | _extract_listen_ports 4)
+            is_used_udp_port=$(netstat -ulnp 2>/dev/null | awk 'NR>2' | _extract_listen_ports 4)
         else
             is_cant_test_port=1
             msg "$is_warn 无法检测端口是否可用."
-            msg "请执行: $(_yellow "${cmd} update -y; ${cmd} install net-tools -y") 来修复此问题."
+            msg "请执行: $(_yellow "${cmd} update -y; ${cmd} install iproute2 -y") 来修复此问题."
             return
         fi
-        # 无监听端口时写入空白哨兵, 避免循环重复调用 netstat/ss
-        [[ $is_used_port ]] || is_used_port=' '
+        # 无监听端口时写入空白哨兵, 避免循环重复调用 ss/netstat
+        [[ $is_used_tcp_port ]] || is_used_tcp_port=' '
+        [[ $is_used_udp_port ]] || is_used_udp_port=' '
+        is_used_port="$is_used_tcp_port"$'\n'"$is_used_udp_port"
     fi
-    normalized=" ${is_used_port//$'\n'/ } "
+    case $proto in
+    tcp)
+        normalized=" ${is_used_tcp_port//$'\n'/ } "
+        ;;
+    udp)
+        normalized=" ${is_used_udp_port//$'\n'/ } "
+        ;;
+    *)
+        normalized=" ${is_used_tcp_port//$'\n'/ } ${is_used_udp_port//$'\n'/ } "
+        ;;
+    esac
     if [[ -n $target && $normalized == *" $target "* ]]; then
         printf '%s\n' "$target"
     fi
@@ -224,6 +267,8 @@ is_port_used() {
 
 # ask input a string or pick a option for list.
 ask() {
+    local cli_was_locked=$is_cli_locked
+    [[ $cli_was_locked ]] && _cli_unlock
     case $1 in
     set_ss_method)
         is_tmp_list=(${ss_method_list[@]})
@@ -319,6 +364,9 @@ ask() {
         msg "输入${is_err}"
     done
     unset is_opt_msg is_opt_input_msg is_tmp_list is_ask_result is_default_arg is_emtpy_exit
+    if [[ $cli_was_locked ]]; then
+        _cli_lock || return 1
+    fi
 }
 
 # Validate the combined configuration before replacing a file on the same filesystem.
@@ -567,10 +615,20 @@ change() {
     1)
         # new port
         is_new_port=$3
-        [[ $host && ! $is_caddy || $is_no_auto_tls ]] && err "($is_config_file) 不支持更改端口, 因为没啥意义."
+        [[ $host && ! $is_caddy && ! $is_no_auto_tls ]] && err "($is_config_file) 不支持更改端口."
+        local is_port_proto=tcp is_caddy_port_ok=
+        case ${is_old_net,,} in
+        tuic | hysteria2 | hy* | quic) is_port_proto=udp ;;
+        esac
         if [[ $is_new_port && ! $is_auto ]]; then
             [[ ! $(is_test port $is_new_port) ]] && err "请输入正确的端口, 可选(1-65535)"
-            [[ $is_new_port != 443 && $(is_test port_used $is_new_port) ]] && err "无法使用 ($is_new_port) 端口"
+            if [[ $is_caddy && $host ]]; then
+                [[ $is_new_port == 443 || $is_new_port == "$is_https_port" ]] && is_caddy_port_ok=1
+                if [[ ! $is_caddy_port_ok && -d $is_caddy_conf ]] && grep -qsE "^[^#[:space:]].*:${is_new_port}([[:space:],{]|$)" "$is_caddy_conf"/*.conf; then
+                    is_caddy_port_ok=1
+                fi
+            fi
+            [[ ! $is_caddy_port_ok && $(is_test port_used "$is_new_port" "$is_port_proto") ]] && err "无法使用 ($is_new_port) 端口"
         fi
         [[ $is_auto ]] && get_port && is_new_port=$tmp_port
         [[ ! $is_new_port ]] && ask string is_new_port "请输入新端口:"
@@ -582,6 +640,9 @@ change() {
             manage restart caddy 9>&- &
             acl_sync_hook
             info
+        elif [[ $is_no_auto_tls ]]; then
+            port=$is_new_port
+            add $net
         else
             add $net $is_new_port
         fi
@@ -688,8 +749,9 @@ change() {
                     ! "$is_core_bin" check -c "$tmp_json" &>/dev/null; then
                     rc=$((rc | 1))
                 fi
-                if [[ ! $is_new_public_key =~ ^[A-Za-z0-9_-]{43}=?$ ]] ||
-                    ! jq --arg key "$is_new_public_key" '.inbounds[0].tls.reality.private_key = $key' \
+                local norm_pub=${is_new_public_key%=}
+                if [[ ! $norm_pub =~ ^[A-Za-z0-9_-]{43}$ ]] ||
+                    ! jq --arg key "$norm_pub" '.inbounds[0].tls.reality.private_key = $key' \
                         "$is_conf_dir/$is_config_file" >"$tmp_json" 2>/dev/null ||
                     ! "$is_core_bin" check -c "$tmp_json" &>/dev/null; then
                     rc=$((rc | 2))
@@ -715,7 +777,7 @@ change() {
                 return 1
             }
             is_private_key=$is_new_private_key
-            is_public_key=$is_new_public_key
+            is_public_key=${is_new_public_key%=}
             add $net
         fi
         ;;
@@ -726,9 +788,6 @@ change() {
         [[ $is_auto ]] && is_new_servername=$is_random_servername
         [[ ! $is_new_servername ]] && ask string is_new_servername "请输入新的 serverName:"
         is_servername=$is_new_servername
-        [[ $(grep -i "^233boy.com$" <<<$is_servername) ]] && {
-            err "你干嘛～哎呦～"
-        }
         add $net
         ;;
     11)
@@ -740,13 +799,9 @@ change() {
         [[ ! -f $is_caddy_conf/${host}.conf.add ]] && err "无法配置伪装网站."
         [[ ! $is_new_proxy_site ]] && ask string is_new_proxy_site "请输入新的伪装网站 (例如 example.com):"
         proxy_site=$(sed 's#^.*//##;s#/$##' <<<$is_new_proxy_site)
-        [[ $(grep -i "^233boy.com$" <<<$proxy_site) ]] && {
-            err "你干嘛～哎呦～"
-        } || {
-            load caddy.sh
-            caddy_config proxy || return 1
-            manage restart caddy 9>&- &
-        }
+        load caddy.sh
+        caddy_config proxy || return 1
+        manage restart caddy 9>&- &
         msg "\n已更新伪装网站为: $(_green $proxy_site) \n"
         ;;
     12)
@@ -964,7 +1019,8 @@ add() {
         local ver_clean=${is_core_ver#v}
         ver_clean=${ver_clean%%[-+]*}
         IFS=. read -r is_core_major is_core_minor _ <<<"$ver_clean"
-        if [[ ! $is_core_major =~ ^[0-9]+$ || ! $is_core_minor =~ ^[0-9]+$ ]] ||
+        # 仅对可解析的正式版本号拦截 <1.12; 自编译 dev/unknown 版本放行交由 sing-box check 校验.
+        if [[ $is_core_major =~ ^[0-9]+$ && $is_core_minor =~ ^[0-9]+$ ]] &&
             ((10#$is_core_major < 1 || (10#$is_core_major == 1 && 10#$is_core_minor < 12))); then
             err "当前 sing-box 版本 ($is_core_ver) 不支持 AnyTLS，请先升级 sing-box core 到 1.12.0 或更高版本。"
         fi
@@ -1059,10 +1115,14 @@ add() {
         done
 
         if [[ $is_use_port ]]; then
+            local is_add_proto=tcp
+            case ${is_new_protocol,,} in
+            tuic* | hysteria* | *quic*) is_add_proto=udp ;;
+            esac
             [[ ! $(is_test port ${is_use_port}) ]] && {
                 err "($is_use_port) 不是一个有效的端口. $is_err_tips"
             }
-            [[ $(is_test port_used $is_use_port) && ! $is_gen ]] && {
+            [[ $(is_test port_used "$is_use_port" "$is_add_proto") && ! $is_gen ]] && {
                 err "无法使用 ($is_use_port) 端口. $is_err_tips"
             }
             port=$is_use_port
@@ -1121,10 +1181,13 @@ add() {
     if [[ $is_use_tls ]]; then
         if [[ ! $is_no_auto_tls && ! $is_caddy && ! $is_gen && ! $is_dont_test_host ]]; then
             # test auto tls
-            [[ $(is_test port_used 80) || $(is_test port_used 443) ]] && {
+            [[ $(is_test port_used 80 tcp) || $(is_test port_used 443 tcp) ]] && {
                 get_port
                 is_http_port=$tmp_port
+                local saved_port=$port
+                port=$is_http_port
                 get_port
+                port=$saved_port
                 is_https_port=$tmp_port
                 warn "端口 (80 或 443) 已经被占用, 你也可以考虑使用 no-auto-tls"
                 msg "\e[41m no-auto-tls 帮助(help)\e[0m: $(msg_ul https://233boy.com/$is_core/no-auto-tls/)\n"
@@ -1224,7 +1287,7 @@ get() {
         is_file_str=$2
         [[ ! $is_file_str ]] && is_file_str='.json$'
         # is_all_json=("$(ls $is_conf_dir | grep -E $is_file_str)")
-        readarray -t is_all_json <<<"$(ls $is_conf_dir | grep -E -i "$is_file_str" | sed '/dynamic-port-.*-link/d' | head -233)" # limit max 233 lines for show.
+        readarray -t is_all_json <<<"$(ls $is_conf_dir | grep -E -i "$is_file_str" | sed '/dynamic-port-.*-link/d')"
         [[ ! $is_all_json ]] && err "无法找到相关的配置文件: $2"
         [[ ${#is_all_json[@]} -eq 1 ]] && is_config_file=$is_all_json && is_auto_get_config=1
         [[ ! $is_config_file ]] && {
@@ -1282,6 +1345,13 @@ get() {
         net=
         is_users="users:[{uuid:\"$uuid\"}]"
         is_tls_json='tls:{enabled:true,alpn:["h3"],key_path:"'$is_tls_key'",certificate_path:"'$is_tls_cer'"}'
+        case $is_lower in
+        tuic* | trojan* | hysteria* | anytls* | *quic* | *h2*)
+            if [[ ! $is_gen && ( ! -f $is_tls_cer || ! -f $is_tls_key ) ]] && declare -F ensure_tls_keypair >/dev/null; then
+                ensure_tls_keypair
+            fi
+            ;;
+        esac
         case $is_lower in
         vmess*)
             is_protocol=vmess
@@ -1403,14 +1473,21 @@ get() {
         [[ $is_no_auto_tls || $is_gen || $is_dont_test_host ]] && return
         get_ip
         get ping
-        if [[ ! $(grep $ip <<<$is_host_dns) ]]; then
-            msg "\n请将 ($(_red_bg $host)) 解析到 ($(_red_bg $ip))"
-            msg "\n如果使用 Cloudflare, 在 DNS 那; 关闭 (Proxy status / 代理状态), 即是 (DNS only / 仅限 DNS)"
-            ask string y "我已经确定解析 [y]:"
+        if ! grep -Fwq -- "$ip" <<<"$is_host_dns"; then
+            msg "\n未能确认 ($(_red_bg "$host")) 解析到 ($(_red_bg "$ip"))"
+            msg "\n如果使用 Cloudflare 代理, 请在 DNS 中关闭 (Proxy status / 代理状态), 改为 (DNS only / 仅限 DNS)."
+            msg "如果是 NAT / 多 IP / 纯 IPv6 入口或使用 DNS-01, 可输入 $(_green skip) 跳过检查.\n"
+            ask string is_host_confirm "输入 y 重新检测, 或输入 skip 跳过检查 [y/skip]:"
+            if [[ ${is_host_confirm,,} == skip ]]; then
+                warn "已跳过域名解析校验 ($host)."
+                unset is_host_confirm
+                return
+            fi
+            unset is_host_confirm
             get ping
-            if [[ ! $(grep $ip <<<$is_host_dns) ]]; then
+            if ! grep -Fwq -- "$ip" <<<"$is_host_dns"; then
                 _cyan "\n测试结果: $is_host_dns"
-                err "域名 ($host) 没有解析到 ($ip)"
+                err "域名 ($host) 没有解析到 ($ip); 如需跳过可设置 is_dont_test_host=1 或在提示时输入 skip."
             fi
         fi
         ;;
@@ -1422,12 +1499,21 @@ get() {
         fi
         ;;
     ping)
-        # is_ip_type="-4"
-        # [[ $(grep ":" <<<$ip) ]] && is_ip_type="-6"
-        # is_host_dns=$(ping $host $is_ip_type -c 1 -W 2 | head -1)
-        is_dns_type="a"
-        [[ $(grep ":" <<<$ip) ]] && is_dns_type="aaaa"
-        is_host_dns=$(_wget -qO- --header="accept: application/dns-json" "https://one.one.one.one/dns-query?name=$host&type=$is_dns_type")
+        local dns_type=A alt_type=AAAA
+        [[ $ip == *:* ]] && { dns_type=AAAA; alt_type=A; }
+        is_host_dns=$(_wget -qO- -t 2 -T 5 --header="accept: application/dns-json" "https://one.one.one.one/dns-query?name=$host&type=$dns_type" 2>/dev/null)
+        if [[ ! $is_host_dns ]]; then
+            is_host_dns=$(_wget -qO- -t 2 -T 5 "https://dns.google/resolve?name=$host&type=$dns_type" 2>/dev/null)
+        fi
+        if [[ ! $is_host_dns ]] && type -P getent &>/dev/null; then
+            is_host_dns=$(getent ahosts "$host" 2>/dev/null | awk '{print $1}' | sort -u)
+        fi
+        # 若主记录族未命中且存在公网 DoH, 顺带查询另一地址族便于双栈排查
+        if [[ $is_host_dns ]] && ! grep -Fwq -- "$ip" <<<"$is_host_dns"; then
+            local alt_dns
+            alt_dns=$(_wget -qO- -t 1 -T 4 --header="accept: application/dns-json" "https://one.one.one.one/dns-query?name=$host&type=$alt_type" 2>/dev/null)
+            [[ $alt_dns ]] && is_host_dns="${is_host_dns}"$'\n'"${alt_dns}"
+        fi
         ;;
     install-caddy)
         _green "\n安装 Caddy 实现自动配置 TLS.\n"
@@ -1679,7 +1765,23 @@ url_qr() {
 
 # update core, sh, caddy
 update() {
-    case $1 in
+    local target_arg= ver_arg= arg
+    is_force_update=
+    for arg in "$@"; do
+        case $arg in
+        --force | -f)
+            is_force_update=1
+            ;;
+        *)
+            if [[ ! $target_arg ]]; then
+                target_arg=$arg
+            elif [[ ! $ver_arg ]]; then
+                ver_arg=$arg
+            fi
+            ;;
+        esac
+    done
+    case $target_arg in
     1 | core | $is_core)
         is_update_name=core
         is_show_name=$is_core_name
@@ -1700,10 +1802,10 @@ update() {
         is_update_repo=$is_caddy_repo
         ;;
     *)
-        err "无法识别 ($1), 请使用: $is_core update [core | sh | caddy] [ver]"
+        err "无法识别 ($target_arg), 请使用: $is_core update [core | sh | caddy] [ver] [--force]"
         ;;
     esac
-    [[ $2 ]] && is_new_ver=v${2#v}
+    [[ $ver_arg ]] && is_new_ver=v${ver_arg#v}
     [[ $is_run_ver == $is_new_ver ]] && {
         msg "\n自定义版本和当前 $is_show_name 版本一样, 无需更新.\n"
         exit
@@ -1756,6 +1858,12 @@ _cli_lock() {
         return 1
     fi
     is_cli_locked=1
+}
+
+_cli_unlock() {
+    [[ $is_cli_locked ]] || return 0
+    exec 9>&-
+    is_cli_locked=
 }
 
 # 白名单生效后新增/删除配置会改变保护端口, 需要同步防火墙
@@ -2003,14 +2111,22 @@ main() {
         ;;
     u | up | update | U | update.sh)
         _cli_lock || return 1
-        is_update_name=$2
-        is_update_ver=$3
-        [[ ! $is_update_name ]] && is_update_name=core
-        [[ $1 == 'U' || $1 == 'update.sh' ]] && {
-            is_update_name=sh
-            is_update_ver=
-        }
-        update $is_update_name $is_update_ver
+        if [[ $1 == 'U' || $1 == 'update.sh' ]]; then
+            update sh
+        else
+            local -a update_args=("${@:2}")
+            local has_target=0 uarg
+            for uarg in "${update_args[@]}"; do
+                [[ $uarg == --force || $uarg == -f ]] && continue
+                has_target=1
+                break
+            done
+            if [[ $has_target == 0 ]]; then
+                update core "${update_args[@]}"
+            else
+                update "${update_args[@]}"
+            fi
+        fi
         ;;
     ssss | ss2022)
         get $@

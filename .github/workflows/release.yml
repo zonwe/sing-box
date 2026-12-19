@@ -46,7 +46,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           version=$(sed -n 's/^is_sh_ver=//p' sing-box.sh)
-          if [[ ! $version =~ ^v[0-9]+(\.[0-9]+)+$ || $version != "$RELEASE_TAG" ]]; then
+          if [[ ! $version =~ ^v[0-9]+(\.[0-9]+)+(-[0-9A-Za-z.-]+)?$ || $version != "$RELEASE_TAG" ]]; then
             printf 'Tag %s must match is_sh_ver (%s)\n' "$RELEASE_TAG" "$version" >&2
             exit 1
           fi

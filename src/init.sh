@@ -58,8 +58,8 @@ _wget() {
     wget "$@"
 }
 
-# apt-get, yum, zypper or apk
-cmd=$(type -P apt-get || type -P yum || type -P zypper || type -P apk)
+# apt-get, dnf, yum, zypper or apk
+cmd=$(type -P apt-get || type -P dnf || type -P yum || type -P zypper || type -P apk)
 
 # x64
 case $(uname -m) in
@@ -113,15 +113,20 @@ is_https_port=443
 # core ver
 is_core_ver=$($is_core_bin version | head -n1 | cut -d " " -f3)
 
-# tmp tls key
+# 按需生成自签 TLS 证书, 避免只读命令启动时产生写入副作用
 is_tls_cer=$is_core_dir/bin/tls.cer
 is_tls_key=$is_core_dir/bin/tls.key
-[[ ! -f $is_tls_cer || ! -f $is_tls_key ]] && {
-    is_tls_tmp=${is_tls_key/key/tmp}
-    $is_core_bin generate tls-keypair tls -m 456 >$is_tls_tmp
-    awk '/BEGIN PRIVATE KEY/,/END PRIVATE KEY/' $is_tls_tmp >$is_tls_key
-    awk '/BEGIN CERTIFICATE/,/END CERTIFICATE/' $is_tls_tmp >$is_tls_cer
-    rm $is_tls_tmp
+ensure_tls_keypair() {
+    [[ -f $is_tls_cer && -f $is_tls_key ]] && return 0
+    local is_tls_tmp=${is_tls_key/key/tmp}
+    mkdir -p "${is_tls_cer%/*}" 2>/dev/null || return 1
+    $is_core_bin generate tls-keypair tls -m 456 >"$is_tls_tmp" || {
+        rm -f -- "$is_tls_tmp"
+        return 1
+    }
+    awk '/BEGIN PRIVATE KEY/,/END PRIVATE KEY/' "$is_tls_tmp" >"$is_tls_key"
+    awk '/BEGIN CERTIFICATE/,/END CERTIFICATE/' "$is_tls_tmp" >"$is_tls_cer"
+    rm -f -- "$is_tls_tmp"
 }
 
 if [[ $(pgrep -f $is_core_bin) ]]; then
@@ -142,9 +147,7 @@ if [[ -f $is_caddy_bin && -d $is_caddy_dir && $is_caddy_service ]]; then
     is_caddy=1
     if [[ $is_systemd ]]; then
         [[ -f /lib/systemd/system/caddy.service && ! $(grep '\-\-adapter caddyfile' /lib/systemd/system/caddy.service) ]] && {
-            load systemd.sh
-            install_service caddy
-            systemctl restart caddy &
+            warn "检测到旧版 caddy.service, 建议以 root 运行: $is_core fix-caddyfile"
         }
     fi
     is_caddy_ver=$($is_caddy_bin version | head -n1 | cut -d " " -f1)

@@ -13,7 +13,7 @@ get_latest_version() {
         url="https://api.github.com/repos/$is_caddy_repo/releases/latest?v=$RANDOM"
         ;;
     esac
-    latest_ver=$(_wget -qO- $url | grep tag_name | grep -E -o 'v([0-9.]+)')
+    latest_ver=$(_wget -qO- "$url" | grep tag_name | grep -E -o 'v[0-9]+(\.[0-9]+)+([-+][0-9A-Za-z._+-]+)?' | head -n1)
     [[ ! $latest_ver ]] && {
         err "获取 ${name} 最新版本失败."
     }
@@ -195,12 +195,14 @@ download() {
         mkdir "$tmpdir/package" || exit 1
         if [[ $component == core ]]; then
             tar zxf "$tmpfile" --strip-components 1 -C "$tmpdir/package" || exit 1
-            local check_err
+            local check_err was_running=0
             staged=$tmpdir/package/$is_core
             [[ -f $staged ]] && chmod +x "$staged" && "$staged" version &>/dev/null || exit 1
-            if ! check_err=$("$staged" check -c "$is_config_json" -C "$is_conf_dir" 2>&1); then
-                err "新核心不接受当前配置, 已保留原版本.${check_err:+ ($check_err)}"
-                exit 1
+            if [[ $is_force_update != 1 ]]; then
+                if ! check_err=$("$staged" check -c "$is_config_json" -C "$is_conf_dir" 2>&1); then
+                    err "新核心不接受当前配置, 已保留原版本.${check_err:+ ($check_err)}\n若因跨大版本配置格式变化导致无法升级, 可执行: $is_core update core $latest_ver --force"
+                    exit 1
+                fi
             fi
         else
             tar zxf "$tmpfile" -C "$tmpdir/package" || exit 1
@@ -217,6 +219,14 @@ download() {
                 fi
             fi
         fi
-        install_update "$staged" "$target" "$service" || { err "更新失败, 已尝试恢复原版本, 请检查服务状态."; exit 1; }
+        if [[ $component == core && $is_force_update == 1 ]]; then
+            update_service_running "$service" && was_running=1
+            install_update "$staged" "$target" "" || { err "更新失败, 已尝试恢复原版本, 请检查服务状态."; exit 1; }
+            if [[ $was_running == 1 ]]; then
+                update_service_restart "$service" || warn "核心已强制更新, 但服务未能使用旧配置启动; 请立即执行: $is_core fix-all && $is_core restart"
+            fi
+        else
+            install_update "$staged" "$target" "$service" || { err "更新失败, 已尝试恢复原版本, 请检查服务状态."; exit 1; }
+        fi
     )
 }

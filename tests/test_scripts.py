@@ -593,9 +593,52 @@ change reality key "$NEW_PRIV" "$NEW_PUB"
             NEW_PRIV=good_priv, NEW_PUB=good_pub,
             ALLOW_PRIV=good_priv, ALLOW_PUB=good_pub,
         )
+        # core.sh 顶层 update 路由兼容: 若只传了 --force, 目标默认为 core
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertIn(f"ADD:{good_priv}:{good_pub}", ok.stdout)
         self.assertEqual(list(tmp_dir.glob("sing-box-key.*")), [])
+
+    def test_download_core_force_bypasses_staged_config_check(self):
+        archive = self.root / "core.tar.gz"
+        with tarfile.open(archive, "w:gz") as output:
+            content = b"#!/bin/bash\n[[ $1 == version ]] && exit 0\nexit 1\n"
+            item = tarfile.TarInfo("sing-box-1.12.0-linux-amd64/sing-box")
+            item.size = len(content)
+            item.mode = 0o755
+            output.addfile(item, io.BytesIO(content))
+        target = self.root / "sing-box"
+        target.write_text("#!/bin/bash\necho old\n", encoding="utf-8")
+        names = ("download", "validate_archive", "install_update")
+        script = functions("src/download.sh", *names) + '''
+warn() { printf 'WARN:%s\\n' "$*" >&2; }
+update_service_running() { return 1; }
+_wget() {
+    local output
+    while [[ $# -gt 0 ]]; do
+        if [[ $1 == -O ]]; then output=$2; break; fi
+        shift
+    done
+    cp "$ARCHIVE" "$output"
+}
+is_force_update=$FORCE
+download core v1.12.0
+'''
+        blocked = self.run_shell(
+            script, ARCHIVE=archive.as_posix(), FORCE="0",
+            is_core="sing-box", is_core_name="sing-box", is_core_bin=target.as_posix(),
+            is_core_repo="SagerNet/sing-box", is_arch="amd64",
+        )
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("--force", blocked.stderr)
+        self.assertIn("old", target.read_text(encoding="utf-8"))
+
+        forced = self.run_shell(
+            script, ARCHIVE=archive.as_posix(), FORCE="1",
+            is_core="sing-box", is_core_name="sing-box", is_core_bin=target.as_posix(),
+            is_core_repo="SagerNet/sing-box", is_arch="amd64",
+        )
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        self.assertNotIn("echo old", target.read_text(encoding="utf-8"))
 
     def test_import_in_conf_preserves_source_on_failure_and_backs_up_on_success(self):
         legacy = {
@@ -1763,6 +1806,94 @@ printf 'AFTER_DEL=%s\\n' "${acl_exclude_ports[*]}"
             + '\nerr() { printf "%s\\n" "$*" >&2; exit 1; }\nmsg() { :; }\nacl_exclude_ports=()\nacl_exclude_port 70000\n'
         )
         self.assertNotEqual(bad_res.returncode, 0)
+
+    def test_core_is_test_path_relaxed_and_safe(self):
+        script = functions("src/core.sh", "is_test") + '''
+for p in / /a /ws /api/v1.0/ws /index.html /foo-bar_baz~1; do
+    [[ -n $(is_test path "$p") ]] || { echo "REJECT_GOOD:$p"; exit 1; }
+done
+for p in "" "ws" "/a/../b" "/a//b" "/bad path" "/bad;cmd" "/bad{x}"; do
+    [[ -z $(is_test path "$p") ]] || { echo "ACCEPT_BAD:$p"; exit 1; }
+done
+echo OK
+'''
+        res = self.run_bash(script)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_core_is_port_used_separates_tcp_and_udp_and_ignores_remote_column(self):
+        script = functions("src/core.sh", "_extract_listen_ports", "is_port_used") + '''
+msg() { :; }
+_yellow() { printf '%s' "$*"; }
+type() { [[ $2 == ss ]] && return 0 || return 1; }
+ss() {
+    case "$*" in
+    *-tlnp*)
+        printf 'LISTEN 0 128 0.0.0.0:443 0.0.0.0:9999 users:(("nginx",pid=1234,fd=6))\\n'
+        printf 'LISTEN 0 128 [::]:8443 [::]:* users:(("sing-box",pid=5678,fd=7))\\n'
+        ;;
+    *-ulnp*)
+        printf 'UNCONN 0 0 0.0.0.0:51820 0.0.0.0:* users:(("wg",pid=1111,fd=5))\\n'
+        ;;
+    esac
+}
+[[ -n $(is_port_used 443 tcp) ]] || exit 1
+[[ -z $(is_port_used 443 udp) ]] || exit 2
+[[ -n $(is_port_used 51820 udp) ]] || exit 3
+[[ -z $(is_port_used 51820 tcp) ]] || exit 4
+[[ -z $(is_port_used 9999 all) ]] || exit 5
+[[ -z $(is_port_used 1234 all) ]] || exit 6
+[[ -n $(is_port_used 8443 tcp) ]] || exit 7
+echo OK
+'''
+        res = self.run_bash(script)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_core_anytls_version_gate_allows_dev_and_blocks_old_release(self):
+        source = (ROOT / "src/core.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
+        block = re.search(r"(?ms)^    if \[\[ \$\{is_new_protocol,,\} == 'anytls' \]\]; then\n.*?^    fi", source).group()
+        script = f'''
+err() {{ printf '%s\\n' "$*" >&2; exit 1; }}
+check_ver() {{
+    is_new_protocol=AnyTLS
+    is_core_ver=$1
+    (
+{block}
+    )
+}}
+check_ver v1.12.0 || exit 1
+check_ver dev || exit 2
+check_ver unknown || exit 3
+check_ver v1.11.9 && exit 4
+echo OK
+'''
+        res = self.run_bash(script)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_prerelease_version_regex_keeps_suffix(self):
+        pattern = r"v[0-9]+(\.[0-9]+)+([-+][0-9A-Za-z._+-]+)?"
+        for tag in ("v1.12.0", "v1.12.0-rc.1", "v1.14.0-beta.2", "v2.0.1-alpha.1+build.3"):
+            with self.subTest(tag=tag):
+                res = self.run_bash(
+                    f'printf \'{{"tag_name": "{tag}"}}\\n\' | grep tag_name | grep -E -o \'{pattern}\' | head -n1'
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout.strip(), tag)
+
+    def test_core_cli_unlock_helper_resets_lock_flag(self):
+        script = functions("src/core.sh", "_cli_unlock") + '''
+is_cli_locked=1
+exec 9>/dev/null
+_cli_unlock
+[[ -z $is_cli_locked ]] || exit 1
+_cli_unlock
+echo OK
+'''
+        res = self.run_bash(script)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "OK")
 
 
 if __name__ == "__main__":
