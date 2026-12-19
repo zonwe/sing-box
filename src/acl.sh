@@ -106,28 +106,40 @@ acl_lock_run() {
 }
 
 acl_state_load() {
-    local meta= line
+    local meta= line section=allow
     [[ $acl_state_dir && $acl_state_dir != /acl ]] || acl_init_paths
     acl_enabled=false
     acl_backend=auto
     acl_ignore_conflicts=false
     acl_allow=()
+    acl_exclude_ports=()
     [[ -f $acl_state ]] || return 0
-    # 单次 jq 读取标量与 allow, 并用 flatten 兼容历史二维数组 [[...]] 畸形状态.
+    # 单次 jq 读取标量、allow 与 exclude_ports, 并用 flatten 兼容历史二维数组 [[...]] 畸形状态.
     while IFS= read -r line; do
         if [[ ! $meta ]]; then
             meta=$line
             IFS=$'\t' read -r acl_enabled acl_backend acl_ignore_conflicts <<<"$meta"
             continue
         fi
-        [[ $line ]] && acl_allow+=("$line")
+        if [[ $line == $'\x1eEXCLUDE' ]]; then
+            section=exclude
+            continue
+        fi
+        [[ $line ]] || continue
+        if [[ $section == exclude ]]; then
+            [[ $line =~ ^[0-9]+$ ]] && ((10#$line >= 1 && 10#$line <= 65535)) && acl_exclude_ports+=("$((10#$line))")
+        else
+            acl_allow+=("$line")
+        fi
     done < <(jq -r '
         ([
             ((.enabled // false) | tostring),
             ((.backend // "auto") | if type == "string" and length > 0 then . else "auto" end),
             ((.ignore_conflicts // false) | tostring)
         ] | @tsv),
-        ((.allow // []) | flatten[] | select(type == "string") | gsub("^\\s+|\\s+$"; "") | select(length > 0))
+        ((.allow // []) | flatten[] | select(type == "string") | gsub("^\\s+|\\s+$"; "") | select(length > 0)),
+        "\u001eEXCLUDE",
+        ((.exclude_ports // []) | flatten[] | tostring | gsub("^\\s+|\\s+$"; "") | select(test("^[0-9]+$")))
     ' "$acl_state" 2>/dev/null)
     [[ $acl_enabled == true ]] || acl_enabled=false
     [[ $acl_backend ]] || acl_backend=auto
@@ -135,9 +147,12 @@ acl_state_load() {
 }
 
 _acl_state_save_locked() {
-    local content tmp enabled_json=false ignore_json=false
+    local content tmp enabled_json=false ignore_json=false exclude_json='[]'
     [[ $acl_enabled == true ]] && enabled_json=true
     [[ $acl_ignore_conflicts == true ]] && ignore_json=true
+    if ((${#acl_exclude_ports[@]} > 0)); then
+        exclude_json=$(printf '%s\n' "${acl_exclude_ports[@]}" | jq -Rn '[inputs | select(test("^[0-9]+$")) | tonumber] | unique | sort') || return 1
+    fi
     mkdir -p "$acl_state_dir" && chmod 700 "$acl_state_dir" || return 1
     # 通过 stdin 传入 allow 列表, 避免 jq --args 二维嵌套与 ARG_MAX 限制.
     content=$(
@@ -146,12 +161,15 @@ _acl_state_save_locked() {
         fi | jq -Rn \
             --argjson enabled "$enabled_json" \
             --arg backend "${acl_backend:-auto}" \
-            --argjson ignore_conflicts "$ignore_json" '
+            --argjson ignore_conflicts "$ignore_json" \
+            --argjson exclude_ports "$exclude_json" '
             {
                 enabled: $enabled,
                 backend: $backend,
                 allow: [inputs | select(length > 0)]
-            } + (if $ignore_conflicts then {ignore_conflicts: true} else {} end)
+            }
+            + (if $ignore_conflicts then {ignore_conflicts: true} else {} end)
+            + (if ($exclude_ports | length) > 0 then {exclude_ports: $exclude_ports} else {} end)
         '
     ) || return 1
     tmp=$(mktemp "$acl_state_dir/.config.XXXXXX") || return 1
@@ -344,6 +362,43 @@ acl_del_entry() {
     msg "\n已从白名单移除: $(_yellow "$value")"
 }
 
+acl_validate_port() {
+    local port=$1
+    [[ $port =~ ^[0-9]+$ ]] && ((10#$port >= 1 && 10#$port <= 65535))
+}
+
+acl_exclude_port() {
+    local value port existing
+    value=$(acl_trim "$1")
+    acl_validate_port "$value" || err "请指定有效的端口号 (1-65535), 例如: $is_core acl exclude 443"
+    port=$((10#$value))
+    for existing in "${acl_exclude_ports[@]}"; do
+        if [[ $existing == "$port" ]]; then
+            msg "\n端口 ($port) 已在排除列表中.\n"
+            return 0
+        fi
+    done
+    acl_exclude_ports+=("$port")
+    msg "\n已排除端口 (不受白名单限制): $(_green "$port")"
+}
+
+acl_unexclude_port() {
+    local value port i found=0
+    value=$(acl_trim "$1")
+    acl_validate_port "$value" || err "请指定有效的端口号 (1-65535), 例如: $is_core acl unexclude 443"
+    port=$((10#$value))
+    for i in "${!acl_exclude_ports[@]}"; do
+        if [[ ${acl_exclude_ports[$i]} == "$port" ]]; then
+            unset 'acl_exclude_ports[i]'
+            found=1
+            break
+        fi
+    done
+    [[ $found == 1 ]] || err "排除列表中不存在端口 ($port)."
+    acl_exclude_ports=("${acl_exclude_ports[@]}")
+    msg "\n已取消排除端口: $(_yellow "$port")"
+}
+
 acl_nft_usable() {
     type -P nft &>/dev/null || return 1
     [[ $EUID != 0 ]] && return 0
@@ -433,11 +488,11 @@ acl_backend_label() {
 
 acl_frontend_detect() {
     acl_frontend=
-    if type -P firewall-cmd &>/dev/null && [[ $(firewall-cmd --state 2>/dev/null) == running ]]; then
+    if type -P firewall-cmd &>/dev/null && [[ $(LC_ALL=C firewall-cmd --state 2>/dev/null) == running ]]; then
         acl_frontend=firewalld
         return
     fi
-    if type -P ufw &>/dev/null && [[ $(ufw status 2>/dev/null | head -n1) == *active* ]]; then
+    if type -P ufw &>/dev/null && [[ $(LC_ALL=C ufw status 2>/dev/null | head -n1) =~ ^Status:[[:space:]]*active([[:space:]]|$) ]]; then
         acl_frontend=ufw
         return
     fi
@@ -480,7 +535,8 @@ acl_check_conflicts() {
         }
         warn "检测到其他防火墙表存在 policy drop 的 input 链."
         msg "本模块的 accept 不是最终裁决, 白名单客户端仍可能被那些规则丢弃."
-        err "请先调整或停用该系统防火墙; 了解风险后强制继续: $is_core acl on --yes"
+        msg "如你已在该表中放行代理端口, 执行 --yes 后会记住该选择, 后续自动同步不再拦截."
+        err "请先调整或停用该系统防火墙; 了解风险后强制继续: $is_core acl on --yes (或 $is_core acl sync --yes)"
     }
     return 0
 }
@@ -519,8 +575,10 @@ acl_collect_caddy_site_ports() {
 acl_collect_ports() {
     acl_ports=()
     acl_ports_skipped=()
-    local -a json_files=()
-    local file type listen port raw_rows= file_rows= jq_filter
+    acl_ports_excluded=()
+    local -a json_files=() filtered_ports=()
+    local -A excluded_map=()
+    local file type listen port raw_rows= file_rows= jq_filter excl
     for file in "$is_conf_dir"/*.json; do
         [[ -f $file ]] && json_files+=("$file")
     done
@@ -568,6 +626,19 @@ acl_collect_ports() {
     fi
     [[ ${#acl_ports[@]} -eq 0 ]] || IFS=$'\n' readarray -t acl_ports <<<"$(printf '%s\n' "${acl_ports[@]}" | sort -n -u)"
     [[ ${#acl_ports_skipped[@]} -eq 0 ]] || IFS=$'\n' readarray -t acl_ports_skipped <<<"$(printf '%s\n' "${acl_ports_skipped[@]}" | sort -n -u)"
+    if ((${#acl_exclude_ports[@]} > 0 && ${#acl_ports[@]} > 0)); then
+        for excl in "${acl_exclude_ports[@]}"; do
+            [[ $excl =~ ^[0-9]+$ ]] && excluded_map["$((10#$excl))"]=1
+        done
+        for port in "${acl_ports[@]}"; do
+            if [[ ${excluded_map["$port"]} ]]; then
+                acl_ports_excluded+=("$port")
+            else
+                filtered_ports+=("$port")
+            fi
+        done
+        acl_ports=("${filtered_ports[@]}")
+    fi
     return 0
 }
 
@@ -578,6 +649,7 @@ acl_ports_ok() {
 
 acl_print_ports() {
     msg "保护端口: $(_green "${acl_ports[*]}") (TCP + UDP)"
+    [[ ${#acl_ports_excluded[@]} -gt 0 ]] && msg "排除端口: ${acl_ports_excluded[*]} (已通过 exclude 放行)"
     [[ ${#acl_ports_skipped[@]} -gt 0 ]] && {
         msg "跳过端口: ${acl_ports_skipped[*]} (监听在回环地址, 由 Caddy 前置)"
         [[ $is_caddy && $is_https_port ]] && msg "已包含 Caddy HTTPS 端口: $(_green "$is_https_port")"
@@ -1143,19 +1215,21 @@ acl_sync_bg() {
 
 acl_usage() {
     msg "\n来源 IP 白名单:"
-    msg "   $is_core acl on [--yes]               启用白名单 (使用当前 allow 列表)"
-    msg "   $is_core acl off                      关闭白名单并移除规则"
-    msg "   $is_core acl add <ip | cidr>          添加允许的来源"
-    msg "   $is_core acl del <ip | cidr>          移除来源"
-    msg "   $is_core acl list                     查看 allow 列表"
-    msg "   $is_core acl clear                    清空 allow 列表"
-    msg "   $is_core acl status                   查看状态、后端与保护端口"
-    msg "   $is_core acl sync                     按当前配置重新生成并应用规则"
-    msg "   $is_core acl confirm                  取消启用时的自动回滚"
+    msg "   $is_core acl on [--yes] [--no-rollback]    启用白名单 (使用当前 allow 列表)"
+    msg "   $is_core acl off                           关闭白名单并移除规则"
+    msg "   $is_core acl add <ip | cidr>               添加允许的来源"
+    msg "   $is_core acl del <ip | cidr>               移除来源"
+    msg "   $is_core acl list                          查看 allow 列表"
+    msg "   $is_core acl clear                         清空 allow 列表"
+    msg "   $is_core acl exclude <port>                排除指定端口 (不受白名单限制)"
+    msg "   $is_core acl unexclude <port>              取消排除指定端口"
+    msg "   $is_core acl status                        查看状态、后端与保护端口"
+    msg "   $is_core acl sync [--yes] [--no-rollback]  按当前配置重新生成并应用规则"
+    msg "   $is_core acl confirm                       取消启用时的自动回滚"
     msg "   $is_core acl backend <auto | nft | iptables-legacy>  指定防火墙后端\n"
     msg "\e[41m注意\e[0m: 白名单只放行列表中的来源; 使用 Caddy 自动 TLS 时 80 端口保持开放,"
     msg "否则 ACME 的 HTTP-01 校验会失败, 证书无法续签."
-    msg "启用后如无法连接服务器, 5 分钟内未执行 $(_green "$is_core acl confirm") 会自动回滚.\n"
+    msg "默认启用/同步后 5 分钟内未执行 $(_green "$is_core acl confirm") 会自动回滚; 可传 --no-rollback 或 --confirm 跳过.\n"
 }
 
 acl_status_show() {
@@ -1180,6 +1254,7 @@ acl_status_show() {
     fi
     ports=${acl_ports[*]}
     [[ $ports ]] && msg "保护端口: $ports (TCP + UDP)"
+    [[ ${#acl_exclude_ports[@]} -gt 0 ]] && msg "排除端口: ${acl_exclude_ports[*]}"
     [[ ${#acl_ports_skipped[@]} -gt 0 ]] && msg "跳过端口: ${acl_ports_skipped[*]} (监听在回环地址)"
     applied=$(acl_applied_ports)
     [[ $applied ]] && msg "最近应用: $applied"
@@ -1216,15 +1291,21 @@ _acl_enable_locked() {
 }
 
 acl_enable() {
+    local assume_yes=$1 no_rollback=$2
     acl_require_root
-    acl_lock_run _acl_enable_locked "$1" || return 1
+    acl_lock_run _acl_enable_locked "$assume_yes" || return 1
     acl_service_install
     acl_service_action enable quiet
-    acl_rollback_arm
-    _green "\n白名单已启用."
-    msg "请确认代理客户端仍然可以连接."
-    msg "确认无误后执行: $(_green "$is_core acl confirm") 取消自动回滚."
-    msg "如已无法连接服务器, 无需操作; $acl_rollback_delay 秒后会自动回滚.\n"
+    if [[ $no_rollback == 1 ]]; then
+        acl_rollback_cancel
+        _green "\n白名单已启用 (已跳过自动回滚).\n"
+    else
+        acl_rollback_arm
+        _green "\n白名单已启用."
+        msg "请确认代理客户端仍然可以连接."
+        msg "确认无误后执行: $(_green "$is_core acl confirm") 取消自动回滚."
+        msg "如已无法连接服务器, 无需操作; $acl_rollback_delay 秒后会自动回滚.\n"
+    fi
 }
 
 acl_disable() {
@@ -1241,7 +1322,7 @@ acl_disable() {
 }
 
 acl_sync() {
-    local assume_yes=$1
+    local assume_yes=$1 no_rollback=$2
     acl_require_root
     acl_state_load
     [[ $acl_enabled == true ]] || err "白名单尚未启用, 请先执行: $is_core acl on"
@@ -1254,8 +1335,13 @@ acl_sync() {
     if [[ $is_systemd || $is_openrc ]] && ! acl_service_is_active; then
         acl_service_action start quiet
     fi
-    acl_rollback_arm
-    msg "确认无误后执行: $(_green "$is_core acl confirm") 取消自动回滚."
+    if [[ $no_rollback == 1 ]]; then
+        acl_rollback_cancel
+        _green "\n白名单规则已同步 (已跳过自动回滚).\n"
+    else
+        acl_rollback_arm
+        msg "确认无误后执行: $(_green "$is_core acl confirm") 取消自动回滚."
+    fi
 }
 
 acl_confirm() {
@@ -1373,20 +1459,50 @@ fi
 
 _acl_mutate_locked() {
     local op=$1 value=$2
+    local -a prev_allow
     acl_state_load
+    prev_allow=("${acl_allow[@]}")
     if [[ $op == add ]]; then
         acl_add_entry "$value"
     else
         acl_del_entry "$value"
+        if [[ $acl_enabled == true && ${#acl_allow[@]} -eq 0 ]]; then
+            acl_allow=("${prev_allow[@]}")
+            err "白名单已启用, 不能移除最后一条允许来源; 如需关闭请执行: $is_core acl off"
+        fi
     fi
     _acl_state_save_locked || err "保存白名单状态失败."
     if [[ $acl_enabled == true ]]; then
-        _acl_apply_loaded "" || err "规则更新失败, 请检查后重试: $is_core acl sync"
+        if ! _acl_apply_loaded ""; then
+            acl_allow=("${prev_allow[@]}")
+            _acl_state_save_locked
+            err "规则更新失败, 已保留原白名单配置; 请检查后重试: $is_core acl sync"
+        fi
+    fi
+}
+
+_acl_exclude_locked() {
+    local op=$1 value=$2
+    local -a prev_exclude
+    acl_state_load
+    prev_exclude=("${acl_exclude_ports[@]}")
+    if [[ $op == exclude ]]; then
+        acl_exclude_port "$value"
+    else
+        acl_unexclude_port "$value"
+    fi
+    _acl_state_save_locked || err "保存白名单状态失败."
+    if [[ $acl_enabled == true ]]; then
+        if ! _acl_apply_loaded ""; then
+            acl_exclude_ports=("${prev_exclude[@]}")
+            _acl_state_save_locked
+            err "规则更新失败, 已保留原排除端口配置; 请检查后重试: $is_core acl sync"
+        fi
     fi
 }
 
 _acl_main() {
-    local action=$1
+    local action=$1 assume_yes= no_rollback= arg
     shift 2>/dev/null
     case ${action,,} in
     add)
@@ -1396,6 +1512,14 @@ _acl_main() {
     del | remove)
         acl_require_root
         acl_lock_run _acl_mutate_locked del "$1"
+        ;;
+    exclude)
+        acl_require_root
+        acl_lock_run _acl_exclude_locked exclude "$1"
+        ;;
+    unexclude)
+        acl_require_root
+        acl_lock_run _acl_exclude_locked unexclude "$1"
         ;;
     list | ls)
         acl_state_load
@@ -1415,13 +1539,27 @@ _acl_main() {
         acl_clear
         ;;
     on | enable)
-        [[ $1 == --yes ]] && acl_enable 1 || acl_enable
+        for arg in "$@"; do
+            case $arg in
+            --yes) assume_yes=1 ;;
+            --no-rollback | --confirm) no_rollback=1 ;;
+            *) err "无法识别 acl on 参数 ($arg), 支持: --yes, --no-rollback, --confirm" ;;
+            esac
+        done
+        acl_enable "$assume_yes" "$no_rollback"
         ;;
     off | disable)
         acl_disable
         ;;
     sync)
-        [[ $1 == --yes ]] && acl_sync 1 || acl_sync
+        for arg in "$@"; do
+            case $arg in
+            --yes) assume_yes=1 ;;
+            --no-rollback | --confirm) no_rollback=1 ;;
+            *) err "无法识别 acl sync 参数 ($arg), 支持: --yes, --no-rollback, --confirm" ;;
+            esac
+        done
+        acl_sync "$assume_yes" "$no_rollback"
         ;;
     confirm)
         acl_confirm

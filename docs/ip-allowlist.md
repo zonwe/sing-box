@@ -61,14 +61,16 @@ sing-box acl uninstall  # 连同配置目录一起清除
 
 | 命令 | 说明 |
 | --- | --- |
-| `acl on [--yes]` | 启用白名单，写入防火墙规则并注册开机服务 |
+| `acl on [--yes] [--no-rollback]` | 启用白名单，写入防火墙规则并注册开机服务（`--no-rollback` / `--confirm` 跳过自动回滚） |
 | `acl off` | 关闭并移除全部规则 |
 | `acl add <ip \| cidr>` | 添加允许来源 |
-| `acl del <ip \| cidr>` | 移除来源 |
+| `acl del <ip \| cidr>` | 移除来源（启用状态下不可移除最后一条，需先 `acl off`） |
+| `acl exclude <port>` | 排除指定端口（不受白名单限制，适用于与公开网站共用的端口） |
+| `acl unexclude <port>` | 取消排除指定端口 |
 | `acl list` | 查看列表 |
 | `acl clear` | 清空列表 |
-| `acl status` | 状态、后端、保护端口、开机服务 |
-| `acl sync` | 按当前配置重新生成并应用规则 |
+| `acl status` | 状态、后端、保护端口、排除端口、开机服务 |
+| `acl sync [--yes] [--no-rollback]` | 按当前配置重新生成并应用规则 |
 | `acl confirm` | 取消启用时的自动回滚 |
 | `acl backend <auto \| nft \| iptables-legacy>` | 指定防火墙后端 |
 | `acl uninstall` | 卸载白名单并删除配置目录 |
@@ -83,10 +85,10 @@ sing-box acl uninstall  # 连同配置目录一起清除
 
 ### 5 分钟自动回滚
 
-`on` 和 `sync` 之后会启动一个倒计时：如果 5 分钟内没有执行 `sing-box acl confirm`，
+`on` 和 `sync` 之后默认会启动一个倒计时：如果 5 分钟内没有执行 `sing-box acl confirm`，
 规则会被自动移除并把白名单置为关闭。这是为了在配错白名单、把自己锁在服务器外面时
-无需救援即可恢复。已经确认过配置的场景可以用 `acl sync` 前先确认客户端可用性来跳过，
-或直接执行 `acl confirm`。
+无需救援即可恢复。已经确认过配置的场景可以传 `--no-rollback` 或 `--confirm` 跳过倒计时
+（同时取消已有倒计时），也可以随后执行 `acl confirm`。
 
 ## 4. 保护哪些端口
 

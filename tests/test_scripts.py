@@ -628,7 +628,8 @@ in_conf "$SRC_FILE"
 
 ACL_FUNCTIONS = (
     "_acl_addr_family_into", "acl_addr_family", "acl_trim", "acl_validate_cidr", "acl_state_load",
-    "_acl_state_save_locked", "acl_state_save", "acl_nft_usable", "acl_iptables_bin",
+    "_acl_state_save_locked", "acl_state_save", "acl_validate_port", "acl_exclude_port", "acl_unexclude_port",
+    "acl_nft_usable", "acl_iptables_bin",
     "acl_ipv6_usable", "acl_ipset_usable", "acl_backend_detect", "acl_frontend_detect",
     "acl_check_conflicts", "acl_collect_caddy_site_ports", "acl_collect_ports",
     "acl_ports_ok", "acl_print_ports", "acl_join_ports", "acl_port_chunks",
@@ -636,6 +637,7 @@ ACL_FUNCTIONS = (
     "acl_nft_apply", "acl_nft_remove", "acl_iptables_chain_ok", "acl_iptables_apply",
     "acl_iptables_jump_indices", "acl_iptables_jump", "acl_iptables_remove",
     "_acl_apply_loaded", "acl_apply_locked", "acl_apply", "_acl_remove_locked", "acl_remove", "acl_require_root",
+    "acl_index_of", "acl_add_entry", "acl_del_entry", "_acl_mutate_locked", "_acl_exclude_locked",
 )
 ACL_GLOBALS = re.search(  # 模块顶部的变量定义, 抽取函数时需要一并注入
     r"(?ms)^acl_table=.*?(?=^acl_state_load\(\) \{)",
@@ -1014,6 +1016,32 @@ acl_apply_locked ""
         log = (self.root / "commands.log").read_text(encoding="utf-8")
         self.assertIn("iptables -w -F SB_ACL", log)
         self.assertIn("iptables -w -X SB_ACL", log)
+
+    def test_delete_last_entry_refused_when_enabled_and_exclude_ports_roundtrip(self):
+        self.write_state(["203.0.113.7"], enabled=True)
+        self.write_inbound("reality-8443.json", "vless", 8443)
+        self.write_inbound("hy2-9443.json", "hysteria2", 9443)
+        del_script = self.acl_script('''
+_acl_mutate_locked del 203.0.113.7
+''')
+        del_res = self.run_acl(del_script)
+        self.assertNotEqual(del_res.returncode, 0)
+        self.assertIn("不能移除最后一条", del_res.stderr)
+        saved = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(saved["allow"], ["203.0.113.7"])
+
+        excl_script = self.acl_script('''
+_acl_apply_loaded() { return 0; }
+_acl_exclude_locked exclude 8443 || exit 1
+acl_state_load
+acl_collect_ports
+printf 'EXCL=%s|PORTS=%s\n' "${acl_exclude_ports[*]}" "${acl_ports[*]}"
+''')
+        excl_res = self.run_acl(excl_script)
+        self.assertEqual(excl_res.returncode, 0, excl_res.stderr)
+        self.assertIn("EXCL=8443|PORTS=9443", excl_res.stdout)
+        saved_excl = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(saved_excl["exclude_ports"], [8443])
 
 
 @unittest.skipUnless(BASH, "Bash is required for standalone shell tests")
@@ -1633,6 +1661,89 @@ acl_apply_locked ""
         res = self.run_bash(script)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn("SHOULD_NOT_APPLY", res.stdout)
+
+    def test_acl_frontend_detect_distinguishes_ufw_inactive_from_active(self):
+        script = functions("src/acl.sh", "acl_frontend_detect") + '''
+type() { [[ $2 == ufw ]] && return 0 || return 1; }
+ufw() { printf '%s\\n' "$FAKE_UFW_OUT"; }
+acl_frontend_detect
+printf 'FRONTEND=%s\\n' "$acl_frontend"
+'''
+        for output, expected in (
+            ("Status: inactive", ""),
+            ("Status: active", "ufw"),
+            ("Status: active (logging on)", "ufw"),
+            ("Status: inactively", ""),
+        ):
+            with self.subTest(output=output):
+                res = self.run_bash(script, FAKE_UFW_OUT=output)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout.strip(), f"FRONTEND={expected}")
+
+    def test_acl_enable_and_sync_no_rollback_skip_arming_timer(self):
+        script = (
+            ACL_GLOBALS + "\n"
+            + functions("src/acl.sh", "acl_enable", "acl_sync")
+            + '''
+acl_require_root() { :; }
+_green() { printf '%s' "$*"; }
+msg() { :; }
+acl_lock_run() { return 0; }
+acl_service_install() { :; }
+acl_service_action() { :; }
+acl_service_is_active() { return 0; }
+acl_state_load() { acl_enabled=true; acl_ignore_conflicts=false; }
+acl_apply() { return 0; }
+acl_rollback_cancel() { printf 'CANCEL\\n'; }
+acl_rollback_arm() { printf 'ARM\\n'; }
+echo "---ENABLE-NORB---"
+acl_enable "" 1
+echo "---SYNC-NORB---"
+acl_sync "" 1
+echo "---SYNC-DEFAULT---"
+acl_sync "" ""
+'''
+        )
+        res = self.run_bash(script)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        en = res.stdout.split("---ENABLE-NORB---")[1].split("---SYNC-NORB---")[0]
+        sn = res.stdout.split("---SYNC-NORB---")[1].split("---SYNC-DEFAULT---")[0]
+        sd = res.stdout.split("---SYNC-DEFAULT---")[1]
+        self.assertIn("CANCEL", en)
+        self.assertNotIn("ARM", en)
+        self.assertIn("CANCEL", sn)
+        self.assertNotIn("ARM", sn)
+        self.assertIn("ARM", sd)
+
+    def test_acl_exclude_ports_validation_and_filtering(self):
+        script = (
+            ACL_GLOBALS + "\n"
+            + functions("src/acl.sh", "acl_trim", "acl_validate_port", "acl_exclude_port", "acl_unexclude_port")
+            + '''
+err() { printf '%s\\n' "$*" >&2; exit 1; }
+msg() { :; }
+_green() { printf '%s' "$*"; }
+_yellow() { printf '%s' "$*"; }
+acl_exclude_ports=()
+acl_exclude_port 443
+acl_exclude_port 08443
+acl_exclude_port 443
+printf 'AFTER_ADD=%s\\n' "${acl_exclude_ports[*]}"
+acl_unexclude_port 443
+printf 'AFTER_DEL=%s\\n' "${acl_exclude_ports[*]}"
+'''
+        )
+        res = self.run_bash(script)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("AFTER_ADD=443 8443", res.stdout)
+        self.assertIn("AFTER_DEL=8443", res.stdout)
+
+        bad_res = self.run_bash(
+            ACL_GLOBALS + "\n"
+            + functions("src/acl.sh", "acl_trim", "acl_validate_port", "acl_exclude_port")
+            + '\nerr() { printf "%s\\n" "$*" >&2; exit 1; }\nmsg() { :; }\nacl_exclude_ports=()\nacl_exclude_port 70000\n'
+        )
+        self.assertNotEqual(bad_res.returncode, 0)
 
 
 if __name__ == "__main__":
