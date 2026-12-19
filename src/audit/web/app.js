@@ -1,9 +1,10 @@
 "use strict";
 
 const minRefreshInterval = 5000;
-const maxRefreshInterval = 300000;
+const maxRefreshInterval = 3600000;
+const maxBackoffInterval = 300000;
 const defaultRefreshInterval = 15000;
-const requestTimeout = 12000;
+const requestTimeout = 25000;
 const exportTimeout = 180000;
 const exportRevokeDelay = 60000;
 const etagCacheMaxEntries = 64;
@@ -130,11 +131,11 @@ function parseRetryAfterMs(headerValue) {
   if (!trimmed) return 0;
   const seconds = Number(trimmed);
   if (Number.isFinite(seconds) && seconds > 0) {
-    return Math.min(maxRefreshInterval, Math.ceil(seconds * 1000));
+    return Math.min(maxBackoffInterval, Math.ceil(seconds * 1000));
   }
   const timestamp = Date.parse(trimmed);
   if (Number.isFinite(timestamp)) {
-    return Math.min(maxRefreshInterval, Math.max(0, timestamp - Date.now()));
+    return Math.min(maxBackoffInterval, Math.max(0, timestamp - Date.now()));
   }
   return 0;
 }
@@ -327,11 +328,11 @@ function canAutoPoll() {
 
 function computeBackoffDelay(retryAfterMs = 0) {
   const base = Math.min(
-    maxRefreshInterval,
+    maxBackoffInterval,
     state.refreshInterval * (2 ** Math.min(state.consecutiveFailures, 6)),
   );
   const jittered = Math.round(base * (0.8 + 0.4 * Math.random()));
-  return Math.min(maxRefreshInterval, Math.max(minRefreshInterval, jittered, retryAfterMs));
+  return Math.min(maxBackoffInterval, Math.max(minRefreshInterval, jittered, retryAfterMs));
 }
 
 function scheduleNextRefresh(outcome, elapsed = 0) {

@@ -1951,6 +1951,73 @@ class Phase1And2RegressionTests(unittest.TestCase):
             server.server_close()
             server.store.close()
 
+    def test_purge_zero_clears_all_history_and_preserves_active(self):
+        store = audit.AuditStore(self.db_path, 90)
+        try:
+            now = int(time.time())
+            with store.lock, store.db:
+                store.db.execute(
+                    "INSERT INTO traffic_samples(ts, upload, download) VALUES (?, 1, 2)",
+                    (now,),
+                )
+                store.db.execute(
+                    "INSERT INTO traffic_15m(ts, upload, download) VALUES (?, 1, 2)",
+                    ((now // 900) * 900,),
+                )
+                store.db.execute(
+                    "INSERT INTO connections(id, start_time, last_seen, status) VALUES ('closed-now', ?, ?, 'closed')",
+                    (now, now),
+                )
+                store.db.execute(
+                    "INSERT INTO connections(id, start_time, last_seen, status) VALUES ('active-now', ?, ?, 'active')",
+                    (now, now),
+                )
+            res = store.purge(0)
+            self.assertEqual(res["samples"], 1)
+            self.assertEqual(res["traffic_15m"], 1)
+            self.assertEqual(res["connections"], 1)
+            remaining = [r[0] for r in store.db.execute("SELECT id FROM connections").fetchall()]
+            self.assertEqual(remaining, ["active-now"])
+            self.assertEqual(store.db.execute("SELECT COUNT(*) FROM traffic_samples").fetchone()[0], 0)
+        finally:
+            store.close()
+
+    def test_normalize_http_tuning_settings_and_build_server_applies_them(self):
+        defaults = audit.normalize_settings({})
+        self.assertEqual(defaults["max_connections"], 64)
+        self.assertEqual(defaults["auth_rate_limit_max_failures"], 10)
+        self.assertEqual(defaults["auth_rate_limit_lockout"], 60)
+
+        cfg = {
+            "listen": "127.0.0.1",
+            "port": 0,
+            "database": self.db_path,
+            "collector_url": "http://127.0.0.1:1",
+            "web_token": "test-web-token-123456",
+            "max_connections": 96,
+            "auth_rate_limit_max_failures": 25,
+            "auth_rate_limit_lockout": 120,
+            "web_root": str(ROOT / "src" / "audit" / "web"),
+        }
+        server = audit.build_server(cfg)
+        try:
+            self.assertEqual(server.max_connections, 96)
+            self.assertEqual(server.auth_limiter.max_failures, 25)
+            self.assertEqual(server.auth_limiter.lockout_seconds, 120.0)
+        finally:
+            server.server_close()
+            server.store.close()
+
+    def test_threading_http_server_supports_ipv6_loopback(self):
+        try:
+            server = audit.ThreadingHTTPServer(("::1", 0), audit.AuditHandler)
+        except OSError:
+            self.skipTest("IPv6 loopback not available in this environment")
+        try:
+            self.assertEqual(server.address_family, socket.AF_INET6)
+        finally:
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,9 @@ import store as _store_mod  # noqa: E402
 
 from collector import COLLECTOR_RETRY_MAX, Collector
 from http_api import (
+    AUTH_RATE_LIMIT_LOCKOUT,
+    AUTH_RATE_LIMIT_MAX_FAILURES,
+    MAX_CONCURRENT_CONNECTIONS,
     AuditHandler,
     AuthRateLimiter,
     ResponseCache,
@@ -110,6 +113,24 @@ def normalize_settings(config):
         config["trusted_proxies"] = [str(item).strip() for item in raw_proxies if str(item or "").strip()]
     else:
         config["trusted_proxies"] = []
+    config["max_connections"] = clamp(
+        as_int(config.get("max_connections", MAX_CONCURRENT_CONNECTIONS), MAX_CONCURRENT_CONNECTIONS),
+        4,
+        256,
+    )
+    config["auth_rate_limit_max_failures"] = clamp(
+        as_int(
+            config.get("auth_rate_limit_max_failures", AUTH_RATE_LIMIT_MAX_FAILURES),
+            AUTH_RATE_LIMIT_MAX_FAILURES,
+        ),
+        1,
+        1000,
+    )
+    config["auth_rate_limit_lockout"] = clamp(
+        as_int(config.get("auth_rate_limit_lockout", AUTH_RATE_LIMIT_LOCKOUT), AUTH_RATE_LIMIT_LOCKOUT),
+        1,
+        3600,
+    )
     return config
 
 
@@ -158,10 +179,18 @@ def build_server(config):
         raise ValueError("web_token 不能为空")
     store = AuditStore(config["database"], config.get("retention_days", 90), **_store_kwargs(config))
     try:
-        server = ThreadingHTTPServer((config["listen"], config["port"]), AuditHandler)
+        server = ThreadingHTTPServer(
+            (config["listen"], config["port"]),
+            AuditHandler,
+            max_connections=config["max_connections"],
+        )
     except Exception:
         store.close()
         raise
+    server.auth_limiter = AuthRateLimiter(
+        max_failures=config["auth_rate_limit_max_failures"],
+        lockout_seconds=config["auth_rate_limit_lockout"],
+    )
     resolver = ConfigIdentityResolver(config.get("config_dir", ""))
     collector = Collector(
         store, config["collector_url"], config.get("collector_secret", ""),
@@ -234,7 +263,8 @@ def main():
     signal.signal(signal.SIGTERM, stop_handler)
     signal.signal(signal.SIGINT, stop_handler)
     server.collector.start()
-    print("sing-box audit listening on http://{}:{}".format(config["listen"], config["port"]), flush=True)
+    display_host = "[{}]".format(config["listen"]) if ":" in str(config["listen"]) else config["listen"]
+    print("sing-box audit listening on http://{}:{}".format(display_host, config["port"]), flush=True)
     try:
         server.serve_forever(poll_interval=0.5)
     finally:

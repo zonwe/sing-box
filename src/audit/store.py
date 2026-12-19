@@ -1402,9 +1402,15 @@ class AuditStore:
         if flush_first:
             self.flush()
         batch_size = max(1, as_int(batch_size, PURGE_BATCH_SIZE))
-        cutoff = int(time.time()) - clamp(as_int(days, self.retention_days), 1, 3650) * 86400
-        cutoff_15m = (cutoff // TRAFFIC_15M_BUCKET_SECONDS) * TRAFFIC_15M_BUCKET_SECONDS
-        cutoff_day = (cutoff // OPTION_BUCKET_SECONDS) * OPTION_BUCKET_SECONDS
+        clamped_days = clamp(as_int(days, self.retention_days), 0, 3650)
+        if clamped_days == 0:
+            cutoff = int(time.time()) + 1
+            cutoff_15m = ((cutoff + TRAFFIC_15M_BUCKET_SECONDS - 1) // TRAFFIC_15M_BUCKET_SECONDS) * TRAFFIC_15M_BUCKET_SECONDS
+            cutoff_day = ((cutoff + OPTION_BUCKET_SECONDS - 1) // OPTION_BUCKET_SECONDS) * OPTION_BUCKET_SECONDS
+        else:
+            cutoff = int(time.time()) - clamped_days * 86400
+            cutoff_15m = (cutoff // TRAFFIC_15M_BUCKET_SECONDS) * TRAFFIC_15M_BUCKET_SECONDS
+            cutoff_day = (cutoff // OPTION_BUCKET_SECONDS) * OPTION_BUCKET_SECONDS
         deadline = (time.monotonic() + budget_seconds) if budget_seconds is not None else None
         remaining = max_batches
         total_batches = [0]

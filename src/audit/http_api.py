@@ -464,6 +464,8 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     max_connections = MAX_CONCURRENT_CONNECTIONS
 
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, max_connections=None):
+        if server_address and ":" in str(server_address[0]):
+            self.address_family = socket.AF_INET6
         limit = self.max_connections if max_connections is None else max(1, int(max_connections))
         self.max_connections = limit
         self.connection_slots = threading.BoundedSemaphore(limit)

@@ -76,7 +76,13 @@ update_service_restart() {
         listen=$(jq -r '.listen // empty' "$is_audit_config" 2>/dev/null)
         port=$(jq -r '.port // empty' "$is_audit_config" 2>/dev/null)
         [[ $listen && $port ]] || return 1
-        [[ $listen == 0.0.0.0 ]] && listen=127.0.0.1
+        listen=${listen#\[}
+        listen=${listen%\]}
+        case $listen in
+        0.0.0.0) listen=127.0.0.1 ;;
+        ::) listen="[::1]" ;;
+        *:*) listen="[$listen]" ;;
+        esac
     fi
     for ((attempt = 1; attempt <= max_attempts; attempt++)); do
         sleep 1

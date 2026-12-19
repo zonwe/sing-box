@@ -208,10 +208,11 @@ sing-box audit status
 
 ### 4.2 指定监听地址和端口
 
-首次启用时可指定 IPv4 地址和端口：
+首次启用时可指定 IPv4、IPv6 或 `localhost` 地址和端口：
 
 ```bash
 sing-box audit enable 127.0.0.1 9191
+sing-box audit enable ::1 9191
 ```
 
 如确实需要监听全部网卡：
@@ -311,6 +312,7 @@ server {
 
 还应至少采用一种额外保护：
 
+- 在反向代理后面运行时，建议先执行 `sing-box audit set trusted-proxies 127.0.0.1,::1`，否则所有外部请求在服务端看来都来自 `127.0.0.1`，单个客户端输错令牌触发 429 限流后会连带影响其他用户及本机 `audit status` / `audit export`。
 - 只允许管理网段或 VPN 网段访问。
 - 在反向代理增加 Basic Auth、单点登录或访问策略。
 - 在云安全组或主机防火墙限制 443 的来源。
@@ -431,7 +433,7 @@ sing-box audit set token 'replace-with-a-long-random-token'
 语法：
 
 ```text
-sing-box audit export [csv|json] [1h|6h|24h|7d|30d|all] [输出文件]
+sing-box audit export [csv|json] [1h|6h|24h|7d|30d|all|start..end] [输出文件]
 ```
 
 示例：
@@ -442,6 +444,9 @@ sing-box audit export csv 24h
 
 # 导出最近 7 天到指定文件
 sing-box audit export csv 7d /root/sing-box-audit-7d.csv
+
+# 导出自定义起止时间
+sing-box audit export json 2026-08-01T00:00:00Z..2026-08-02T00:00:00Z /root/sing-box-audit-custom.json
 
 # 导出全部保留数据为 JSON
 sing-box audit export json all /root/sing-box-audit-all.json
@@ -493,10 +498,11 @@ sing-box audit config-report json all /root/sing-box-audit-config-usage.json
 删除指定天数以前的数据：
 
 ```bash
-sing-box audit purge 30
+sing-box audit purge 30   # 删除 30 天以前的数据
+sing-box audit purge 0    # 清空全部历史审计数据（活动连接保留）
 ```
 
-上面的命令表示删除 30 天以前的总流量采样、连接增量采样和已结束连接。活动连接不会被删除。
+上面的命令表示删除指定天数以前的总流量采样、连接增量采样和已结束连接。活动连接不会被删除；传 `0` 可清空全部历史采样和已结束连接。
 
 服务本身还会根据 `retention_days` 每小时自动检查并清理过期数据。
 
@@ -789,7 +795,10 @@ sing-box audit set interval 3   # 有流量时的采集间隔, 1–60 秒
 | `sqlite_reader_cache_mb` | `1`–`128`（MiB） | `8` | 池化只读连接单连接页缓存上限 |
 | `sqlite_read_slots` | `1`–`32` | `6` | 并发只读连接池容量，超限时返回 `503` 与 `Retry-After` |
 | `sqlite_temp_store` | `"memory"` / `"file"` | `"memory"` | SQLite 临时排序/分组 B-tree 存放位置（低内存 VPS 建议 `"file"`） |
-| `trusted_proxies` | 字符串数组（IP/CIDR） | `[]` | 受信任反向代理来源列表；仅当直连来源命中该列表时，鉴权限流才从 `X-Forwarded-For` 取右起首个非可信 IP |
+| `trusted_proxies` | 字符串数组（IP/CIDR） | `[]` | 受信任反向代理来源列表（也可通过 `sing-box audit set trusted-proxies 127.0.0.1,::1` 设置）；仅当直连来源命中该列表时，鉴权限流才从 `X-Forwarded-For` 取右起首个非可信 IP |
+| `max_connections` | `4`–`256` | `64` | HTTP 服务最大并发连接数 |
+| `auth_rate_limit_max_failures` | `1`–`1000` | `10` | 60 秒窗口内鉴权失败上限 |
+| `auth_rate_limit_lockout` | `1`–`3600`（秒） | `60` | 触发鉴权限流后的锁定时长 |
 
 `sing-box audit status` 会显示当前生效的采集间隔、空闲间隔和页面刷新间隔。
 

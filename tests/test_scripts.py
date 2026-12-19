@@ -164,7 +164,7 @@ exit "$result"
 
     def test_export_failure_preserves_report_and_success_replaces_it(self):
         output = self.root / "report with spaces.json"
-        script = functions("src/audit.sh", "_audit_local_wget", "audit_export") + '''
+        script = functions("src/audit.sh", "_audit_local_wget", "audit_format_host", "audit_export") + '''
 audit_config_get() { printf 'synthetic\n'; }
 _wget() {
     while [[ $# -gt 0 ]]; do
@@ -261,7 +261,7 @@ audit_set "$OPTION" "$VALUE"
                 self.assertEqual(list(tmp_dir.iterdir()), [])
 
     def test_audit_service_is_ready_checks_service_and_health(self):
-        script = functions("src/audit.sh", "_audit_local_wget", "audit_service_is_ready") + '''
+        script = functions("src/audit.sh", "_audit_local_wget", "audit_format_host", "audit_service_is_ready") + '''
 sleep() { :; }
 systemctl() { [[ $SVC_ACTIVE == 1 ]]; }
 _wget() {
@@ -475,8 +475,40 @@ audit_set interval 08
         saved = json.loads((self.root / "config.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["poll_interval"], 8)
 
+    def test_audit_set_trusted_proxies(self):
+        config = {
+            "listen": "127.0.0.1", "port": 9091,
+            "database": (self.root / "audit.db").as_posix(),
+            "config_dir": self.conf.as_posix(),
+            "collector_url": "http://127.0.0.1:9090",
+            "web_token": "0123456789abcdef0123456789abcdef",
+            "poll_interval": 1, "retention_days": 90,
+        }
+        (self.root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        script = functions("src/audit.sh", "audit_set", "_audit_update_config", "_audit_run_python") + '''
+err() { printf '%s\\n' "$*" >&2; exit 1; }
+audit_require_root() { :; }
+audit_service_action() { return 0; }
+audit_service_is_ready() { return 0; }
+audit_sync_permissions() { :; }
+python3() { return 0; }
+audit_set trusted-proxies "$PROXIES"
+'''
+        ok = self.run_shell(script, PROXIES="127.0.0.1,::1,10.0.0.0/8")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(
+            json.loads((self.root / "config.json").read_text(encoding="utf-8"))["trusted_proxies"],
+            ["127.0.0.1", "::1", "10.0.0.0/8"],
+        )
+        clr = self.run_shell(script, PROXIES="none")
+        self.assertEqual(clr.returncode, 0, clr.stderr)
+        self.assertEqual(
+            json.loads((self.root / "config.json").read_text(encoding="utf-8"))["trusted_proxies"],
+            [],
+        )
+
     def test_audit_local_wget_unsets_proxy_without_busybox_flag(self):
-        script = functions("src/audit.sh", "_audit_local_wget", "audit_service_is_ready", "audit_export") + '''
+        script = functions("src/audit.sh", "_audit_local_wget", "audit_format_host", "audit_service_is_ready", "audit_export") + '''
 sleep() { :; }
 systemctl() { return 0; }
 audit_config_get() {
@@ -1599,7 +1631,7 @@ update_service_restart sing-box-audit
     def test_audit_service_is_ready_waits_beyond_5s_and_fails_fast_on_inactive(self):
         attempts_file = self.root / "ready-attempts"
         wget_log = self.root / "ready-wget.log"
-        script = functions("src/audit.sh", "_audit_local_wget", "audit_service_is_ready") + '''
+        script = functions("src/audit.sh", "_audit_local_wget", "audit_format_host", "audit_service_is_ready") + '''
 is_systemd=1
 is_audit_name=sing-box-audit
 sleep() { :; }
@@ -1894,6 +1926,80 @@ echo OK
         res = self.run_bash(script)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_audit_listen_ipv6_and_format_host_helpers(self):
+        script = (
+            functions("src/audit.sh", "audit_normalize_listen", "audit_validate_listen", "audit_format_host", "audit_controller_url")
+            + '''
+err() { printf 'ERR:%s\\n' "$*" >&2; exit 1; }
+msg() { printf '%s\\n' "$*"; }
+for addr in localhost 127.0.0.1 0.0.0.0 ::1 :: "[::1]" 2001:db8::1; do
+    audit_validate_listen "$addr" || { echo "FAIL_GOOD:$addr"; exit 1; }
+done
+for addr in 0127.0.0.1 256.1.1.1 1::2::3 "[127.0.0.1]" not-an-ip; do
+    (audit_validate_listen "$addr") >/dev/null 2>&1 && { echo "FAIL_BAD:$addr"; exit 1; }
+done
+[[ $(audit_normalize_listen "[::1]") == "::1" ]] || exit 2
+[[ $(audit_format_host "::" loopback) == "[::1]" ]] || exit 3
+[[ $(audit_format_host "2001:db8::1" loopback) == "[2001:db8::1]" ]] || exit 4
+[[ $(audit_format_host "0.0.0.0" loopback) == "127.0.0.1" ]] || exit 5
+[[ $(audit_format_host "::" display) == "服务器IP" ]] || exit 6
+[[ $(audit_controller_url "[::]:9090") == "http://[::1]:9090" ]] || exit 7
+echo OK
+'''
+        )
+        res = self.run_bash(script)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_install_validate_audit_listen_and_is_valid_ip(self):
+        script = functions("install.sh", "is_valid_ip", "validate_audit_listen_arg") + '''
+for addr in localhost 127.0.0.1 0.0.0.0 ::1 :: "[::1]" 2001:db8::1; do
+    validate_audit_listen_arg "$addr" || { echo "FAIL_GOOD:$addr"; exit 1; }
+done
+for addr in 0127.0.0.1 256.1.1.1 1::2::3 "[127.0.0.1]" not-an-ip; do
+    validate_audit_listen_arg "$addr" && { echo "FAIL_BAD:$addr"; exit 1; }
+done
+echo OK
+'''
+        res = self.run_bash(script)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_audit_export_accepts_custom_range_and_purge_allows_zero(self):
+        script = functions("src/audit.sh", "_audit_local_wget", "audit_format_host", "audit_export", "audit_purge") + '''
+err() { printf 'ERR:%s\\n' "$*" >&2; exit 1; }
+msg() { :; }
+_green() { printf '%s\\n' "$*"; }
+audit_require_root() { :; }
+audit_config_get() {
+    case $1 in
+    .port) printf '9091\\n' ;;
+    .listen) printf '::1\\n' ;;
+    .web_token) printf 'secret-token-value-1234\\n' ;;
+    esac
+}
+_wget() {
+    printf '%s\\n' "$*" >"$WGET_LOG"
+    while [[ $# -gt 0 ]]; do
+        if [[ $1 == -O ]]; then printf '[]\\n' >"$2"; return 0; fi
+        shift
+    done
+}
+_audit_run_python() { printf '%s\\n' "$*" >"$PURGE_LOG"; }
+audit_export json "2026-08-01T00:00:00+08:00..2026-08-02T00:00:00Z" "$OUT_FILE" || exit 1
+audit_purge 0 || exit 2
+'''
+        wlog = self.root / "exp-wget.log"
+        plog = self.root / "purge.log"
+        out = self.root / "custom.json"
+        cfg = self.root / "audit.json"
+        cfg.write_text("{}\n", encoding="utf-8")
+        res = self.run_bash(script, WGET_LOG=wlog, PURGE_LOG=plog, OUT_FILE=out, is_audit_config=cfg)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        logged = wlog.read_text(encoding="utf-8")
+        self.assertIn("http://[::1]:9091/api/export?format=json&start=2026-08-01T00:00:00%2B08:00&end=2026-08-02T00:00:00Z", logged)
+        self.assertIn("--purge 0", plog.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

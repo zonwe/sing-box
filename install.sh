@@ -149,18 +149,13 @@ show_help() {
 
 validate_audit_listen_arg() {
     local listen=$1
-    local octet
-    local old_ifs=$IFS
     [[ $listen == localhost ]] && return 0
-    [[ $listen =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
-    IFS=.
-    for octet in $listen; do
-        if ((10#$octet > 255)); then
-            IFS=$old_ifs
-            return 1
-        fi
-    done
-    IFS=$old_ifs
+    if [[ $listen == \[*\] ]]; then
+        listen=${listen#\[}
+        listen=${listen%\]}
+        [[ $listen == *:* ]] || return 1
+    fi
+    is_valid_ip "$listen"
 }
 
 # install dependent pkg
@@ -413,9 +408,10 @@ pass_args() {
                 err "($1) 缺少必需参数, 正确使用示例: [$1 127.0.0.1]"
             }
             validate_audit_listen_arg "$2" || {
-                err "($2) 不是有效的审计监听地址, 请输入 IPv4 地址或 localhost."
+                err "($2) 不是有效的审计监听地址, 请输入 IPv4、IPv6 或 localhost."
             }
-            is_audit_listen=$2
+            is_audit_listen=${2#\[}
+            is_audit_listen=${is_audit_listen%\]}
             shift 2
             ;;
         --audit-port)
@@ -528,7 +524,13 @@ update_service_restart() {
         listen=$(jq -r '.listen // empty' "$is_audit_config" 2>/dev/null)
         port=$(jq -r '.port // empty' "$is_audit_config" 2>/dev/null)
         [[ $listen && $port ]] || return 1
-        [[ $listen == 0.0.0.0 ]] && listen=127.0.0.1
+        listen=${listen#\[}
+        listen=${listen%\]}
+        case $listen in
+        0.0.0.0) listen=127.0.0.1 ;;
+        ::) listen="[::1]" ;;
+        *:*) listen="[$listen]" ;;
+        esac
     fi
     for ((attempt = 1; attempt <= max_attempts; attempt++)); do
         sleep 1

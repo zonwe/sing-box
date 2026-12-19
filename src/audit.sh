@@ -7,11 +7,11 @@ audit_usage() {
     msg "   $is_core audit url                             显示前端访问地址"
     msg "   $is_core audit token                           显示前端访问令牌"
     msg "   $is_core audit start|stop|restart              管理审计服务"
-    msg "   $is_core audit set <option> <value>             修改 listen/port/retention/interval/idle/refresh/token"
-    msg "   $is_core audit export [csv|json] [range] [file] 导出数据 (range: 1h/6h/24h/7d/30d/all)"
+    msg "   $is_core audit set <option> <value>             修改 listen/port/retention/interval/idle/refresh/token/trusted-proxies"
+    msg "   $is_core audit export [csv|json] [range] [file] 导出数据 (range: 1h/6h/24h/7d/30d/all 或 start..end)"
     msg "   $is_core audit report [csv|json] [range] [file] 按 IP/配置汇总并导出用量"
     msg "   $is_core audit config-report [csv|json] [range] [file] 按配置文件汇总并导出用量"
-    msg "   $is_core audit purge <days>                    删除指定天数以前的数据"
+    msg "   $is_core audit purge <days>                    删除指定天数以前的数据 (0 表示清空全部历史)"
     msg "   $is_core audit disable                         停止并禁用服务, 保留配置和数据"
     msg "   $is_core audit uninstall [-y]                  卸载审计服务并删除全部审计数据\n"
 }
@@ -32,19 +32,90 @@ audit_validate_port() {
     [[ $(is_test port "$1") ]] || err "端口必须在 1 到 65535 之间."
 }
 
+# 归一化并校验 IPv4/IPv6/localhost 监听地址 (支持去方括号)
+audit_normalize_listen() {
+    local value=$1
+    if [[ $value == \[*\] ]]; then
+        value=${value#\[}
+        value=${value%\]}
+    fi
+    printf '%s' "$value"
+}
+
 audit_validate_listen() {
-    [[ $1 == localhost ]] && return
-    [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || err "监听地址仅支持 IPv4 或 localhost: $1"
-    local octet
-    local old_ifs=$IFS
-    IFS=.
-    for octet in $1; do
-        ((10#$octet <= 255)) || {
-            IFS=$old_ifs
-            err "监听地址格式无效: $1"
-        }
-    done
-    IFS=$old_ifs
+    local raw=$1 value part i left right count=0
+    local -a groups=()
+    [[ $raw == localhost ]] && return 0
+    if [[ $raw == \[*\] ]]; then
+        value=${raw#\[}
+        value=${value%\]}
+        [[ $value == *:* ]] || err "监听地址格式无效: $raw"
+    else
+        value=$raw
+    fi
+    if [[ $value =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        for i in 1 2 3 4; do
+            part=${BASH_REMATCH[$i]}
+            if [[ $part == 0?* ]] || ((10#$part > 255)); then
+                err "监听地址格式无效: $raw"
+            fi
+        done
+        return 0
+    fi
+    if [[ $value == *:* && $value =~ ^[0-9a-fA-F:]+$ ]]; then
+        [[ $value == *:::* ]] && err "监听地址格式无效: $raw"
+        [[ $value == :* && $value != ::* ]] && err "监听地址格式无效: $raw"
+        [[ $value == *: && $value != *:: ]] && err "监听地址格式无效: $raw"
+        if [[ $value == *::* ]]; then
+            left=${value%%::*}
+            right=${value#*::}
+            [[ $right == *::* ]] && err "监听地址格式无效: $raw"
+            if [[ $left ]]; then
+                IFS=: read -r -a groups <<<"$left"
+                for part in "${groups[@]}"; do
+                    [[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || err "监听地址格式无效: $raw"
+                    ((count++))
+                done
+            fi
+            if [[ $right ]]; then
+                IFS=: read -r -a groups <<<"$right"
+                for part in "${groups[@]}"; do
+                    [[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || err "监听地址格式无效: $raw"
+                    ((count++))
+                done
+            fi
+            ((count < 8)) && return 0
+            err "监听地址格式无效: $raw"
+        fi
+        IFS=: read -r -a groups <<<"$value"
+        for part in "${groups[@]}"; do
+            [[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || err "监听地址格式无效: $raw"
+            ((count++))
+        done
+        ((count == 8)) && return 0
+    fi
+    err "监听地址仅支持 IPv4、IPv6 或 localhost: $raw"
+}
+
+# 将监听地址格式化为 URL 主机部分 (mode=loopback|display)
+audit_format_host() {
+    local host=$1 mode=${2:-loopback}
+    host=${host#\[}
+    host=${host%\]}
+    if [[ $mode == display ]]; then
+        case $host in
+        0.0.0.0 | ::) printf '服务器IP' ;;
+        *:*) printf '[%s]' "$host" ;;
+        *) printf '%s' "$host" ;;
+        esac
+    else
+        case $host in
+        0.0.0.0) printf '127.0.0.1' ;;
+        ::) printf '[::1]' ;;
+        *:*) printf '[%s]' "$host" ;;
+        *) printf '%s' "$host" ;;
+        esac
+    fi
 }
 
 audit_install_python() {
@@ -60,6 +131,12 @@ audit_install_python() {
     *zypper)
         zypper --non-interactive refresh &>/dev/null
         zypper --non-interactive install python3 &>/dev/null
+        ;;
+    *dnf)
+        dnf install -y python3 &>/dev/null || {
+            dnf install -y epel-release &>/dev/null
+            dnf install -y python3 &>/dev/null
+        }
         ;;
     *yum)
         yum install -y python3 &>/dev/null || {
@@ -137,7 +214,13 @@ audit_service_is_ready() {
     local max_attempts=${is_audit_ready_timeout:-60}
     local inactive_streak=0
     [[ $max_attempts =~ ^[0-9]+$ && $max_attempts -ge 1 ]] || max_attempts=60
-    [[ $health_host == 0.0.0.0 ]] && health_host=127.0.0.1
+    health_host=${listen#\[}
+    health_host=${health_host%\]}
+    case $health_host in
+    0.0.0.0) health_host=127.0.0.1 ;;
+    ::) health_host="[::1]" ;;
+    *:*) health_host="[$health_host]" ;;
+    esac
     for ((attempt = 1; attempt <= max_attempts; attempt++)); do
         sleep 1
         if [[ $is_systemd ]]; then
@@ -310,6 +393,9 @@ audit_controller_url() {
     0.0.0.0:*)
         controller=127.0.0.1:${controller##*:}
         ;;
+    "[::]:"*)
+        controller="[::1]:${controller##*:}"
+        ;;
     :*)
         controller=127.0.0.1$controller
         ;;
@@ -334,6 +420,8 @@ audit_enable() {
     fi
 
     audit_validate_listen "$listen"
+    listen=${listen#\[}
+    listen=${listen%\]}
     audit_validate_port "$port"
     audit_install_python
     [[ -f $is_audit_server ]] || err "找不到审计服务程序: $is_audit_server"
@@ -502,8 +590,7 @@ audit_url() {
     local listen port show_host
     listen=$(audit_config_get '.listen')
     port=$(audit_config_get '.port')
-    show_host=$listen
-    [[ $listen == 0.0.0.0 ]] && show_host=服务器IP
+    show_host=$(audit_format_host "$listen" display)
     msg "\n审计页面: $(_green "http://$show_host:$port/")\n"
 }
 
@@ -528,8 +615,7 @@ audit_status() {
         jq -r '[(.listen // ""), (.port // ""), (.retention_days // ""), (.poll_interval // 1), (.idle_interval // 5), (.refresh_interval // 15), (.web_token // "")] | @tsv' \
             "$is_audit_config" 2>/dev/null
     )
-    health_host=$listen
-    [[ $health_host == 0.0.0.0 ]] && health_host=127.0.0.1
+    health_host=$(audit_format_host "$listen" loopback)
     if [[ $service_status == active ]]; then
         service_status=$(_green running)
         health=$(_audit_local_wget -qO- -T 5 "http://$health_host:$port/api/health" 2>/dev/null)
@@ -560,11 +646,13 @@ audit_set() {
     audit_require_root
     [[ -f $is_audit_config ]] || err "流量审计尚未启用."
     local option=$1 value=$2 current_listen current_port new_listen new_port jq_filter jq_type=--argjson
-    [[ $option && $value ]] || err "正确使用: $is_core audit set <listen|port|retention|interval|idle|refresh|token> <value>"
+    [[ $option && $value ]] || err "正确使用: $is_core audit set <listen|port|retention|interval|idle|refresh|token|trusted-proxies> <value>"
     # 先完成所有参数校验再创建临时文件, 避免校验失败时残留临时文件.
     case $option in
     listen)
         audit_validate_listen "$value"
+        value=${value#\[}
+        value=${value%\]}
         jq_filter='.listen = $value'
         jq_type=--arg
         ;;
@@ -603,6 +691,16 @@ audit_set() {
         jq_filter='.web_token = $value'
         jq_type=--arg
         ;;
+    trusted-proxies)
+        if [[ ${value,,} == none ]]; then
+            value='[]'
+        else
+            [[ $value =~ ^[0-9a-fA-F.:/,]+$ ]] || err "trusted-proxies 仅支持逗号分隔的 IP/CIDR 列表, 或 none 清空."
+            value=$(printf '%s' "$value" | tr ',' '\n' | jq -Rn '[inputs | select(length > 0)]') || err "解析 trusted-proxies 失败."
+        fi
+        jq_filter='.trusted_proxies = $value'
+        jq_type=--argjson
+        ;;
     *)
         err "无法识别配置项 ($option)."
         ;;
@@ -623,7 +721,8 @@ audit_export() {
     local range=${2:-24h}
     local output=$3
     local view=$4
-    local listen port token url output_tmp endpoint=export name_part=connections
+    local listen port token url output_tmp endpoint=export name_part=connections query_range timeout_s
+    local custom_start custom_end
     case $view in
     usage)
         endpoint=usage-export
@@ -635,16 +734,36 @@ audit_export() {
         ;;
     esac
     [[ $format == csv || $format == json ]] || err "导出格式仅支持 csv 或 json."
-    [[ $range =~ ^(1h|6h|24h|7d|30d|all)$ ]] || err "时间范围仅支持 1h/6h/24h/7d/30d/all."
+    if [[ $range == *".."* ]]; then
+        custom_start=${range%%..*}
+        custom_end=${range#*..}
+        [[ $custom_start && $custom_end && $custom_end != *".."* ]] || err "自定义时间范围格式应为 start..end (不能包含空格)."
+        [[ $custom_start =~ [[:space:]] || $custom_end =~ [[:space:]] ]] && err "自定义时间范围不能包含空格."
+        custom_start=${custom_start//+/%2B}
+        custom_end=${custom_end//+/%2B}
+        query_range="start=$custom_start&end=$custom_end"
+    elif [[ $range =~ ^(1h|6h|24h|7d|30d|all)$ ]]; then
+        query_range="range=$range"
+    else
+        err "时间范围仅支持 1h/6h/24h/7d/30d/all 或 start..end."
+    fi
     [[ ! $output ]] && output="$PWD/sing-box-audit-$name_part-$(date +%Y%m%d-%H%M%S).$format"
     port=$(audit_config_get '.port')
     listen=$(audit_config_get '.listen')
-    [[ $listen == 0.0.0.0 ]] && listen=127.0.0.1
+    listen=${listen#\[}
+    listen=${listen%\]}
+    case $listen in
+    0.0.0.0) listen=127.0.0.1 ;;
+    ::) listen="[::1]" ;;
+    *:*) listen="[$listen]" ;;
+    esac
     token=$(audit_config_get '.web_token')
-    url="http://$listen:$port/api/$endpoint?format=$format&range=$range"
+    timeout_s=${is_audit_export_timeout:-600}
+    [[ $timeout_s =~ ^[0-9]+$ && 10#$timeout_s -ge 1 ]] || timeout_s=600
+    url="http://$listen:$port/api/$endpoint?format=$format&$query_range"
     [[ ! -d $output ]] || { err "导出路径不能是目录: $output"; return 1; }
     output_tmp=$(mktemp "${output}.tmp.XXXXXX") || { err "无法创建导出临时文件."; return 1; }
-    if ! (_audit_local_wget -q -T 120 --header="Authorization: Bearer $token" -O "$output_tmp" "$url"); then
+    if ! (_audit_local_wget -q -T "$timeout_s" --header="Authorization: Bearer $token" -O "$output_tmp" "$url"); then
         rm -f -- "$output_tmp"
         err "导出失败, 请确认审计服务正在运行."
         return 1
@@ -661,9 +780,14 @@ audit_purge() {
     audit_require_root
     [[ -f $is_audit_config ]] || err "流量审计尚未启用."
     local days=$1
-    [[ $days =~ ^[0-9]+$ && $days -ge 1 && $days -le 3650 ]] || err "请指定 1 到 3650 天: $is_core audit purge <days>"
+    [[ $days =~ ^[0-9]+$ && 10#$days -ge 0 && 10#$days -le 3650 ]] || err "请指定 0 到 3650 天 (0 表示清理全部历史数据): $is_core audit purge <days>"
+    days=$((10#$days))
     _audit_run_python --config "$is_audit_config" --purge "$days" || err "清理审计数据失败."
-    _green "\n已删除 $days 天以前的审计数据.\n"
+    if ((days == 0)); then
+        _green "\n已清空全部历史审计数据 (活动连接保留).\n"
+    else
+        _green "\n已删除 $days 天以前的审计数据.\n"
+    fi
 }
 
 audit_disable() {
